@@ -6,10 +6,11 @@ set -euo pipefail
 
 OPENCODE_VERSION="${OPENCODE_VERSION:-2.4.5}"
 OPENCODE_PORT="${OPENCODE_PORT:-49374}"
-OPENCODE_AUTH_CHECK_PATH="${OPENCODE_AUTH_CHECK_PATH:-/session}"
+OPENCODE_AUTH_CHECK_PATH="${OPENCODE_AUTH_CHECK_PATH:-/api/session}"
 OPENCODE_ROTATE_PASSWORD="${OPENCODE_ROTATE_PASSWORD:-false}"
 OPENCODE_FORCE_RESTART="${OPENCODE_FORCE_RESTART:-false}"
 TAILSCALE_SSH="${TAILSCALE_SSH:-true}"
+TAILSCALE_HOSTNAME="${TAILSCALE_HOSTNAME:-}"
 
 CURL_CONNECT_TIMEOUT=5
 CURL_API_MAX_TIME=10
@@ -126,10 +127,23 @@ setup_tailscale() {
     if [[ "${TAILSCALE_SSH}" == "true" ]]; then
       up_args+=(--ssh)
     fi
+    if [[ -n "${TAILSCALE_HOSTNAME}" ]]; then
+      up_args+=(--hostname="${TAILSCALE_HOSTNAME}")
+    fi
     log "Running: ${SUDO:+${SUDO} }tailscale up ${up_args[*]}"
     ${SUDO} tailscale up "${up_args[@]}"
   else
     log "Tailscale is already authenticated and running."
+    if [[ -n "${TAILSCALE_HOSTNAME}" ]]; then
+      local current_ts_hostname=""
+      current_ts_hostname="$(tailscale status --json 2>/dev/null | jq -r '.Self.HostName // empty' || true)"
+      if [[ "${current_ts_hostname}" != "${TAILSCALE_HOSTNAME}" ]]; then
+        log "Setting Tailscale hostname to ${TAILSCALE_HOSTNAME}..."
+        ${SUDO} tailscale set --hostname="${TAILSCALE_HOSTNAME}"
+      else
+        log "Tailscale hostname already set to ${TAILSCALE_HOSTNAME}."
+      fi
+    fi
   fi
 
   TS_IP="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"

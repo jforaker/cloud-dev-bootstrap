@@ -5,7 +5,7 @@ set -euo pipefail
 # Prints only explicitly allowlisted non-sensitive configuration fields.
 
 OPENCODE_PORT="${OPENCODE_PORT:-49374}"
-OPENCODE_AUTH_CHECK_PATH="${OPENCODE_AUTH_CHECK_PATH:-/session}"
+OPENCODE_AUTH_CHECK_PATH="${OPENCODE_AUTH_CHECK_PATH:-/api/session}"
 CURL_CONNECT_TIMEOUT=5
 CURL_API_MAX_TIME=10
 
