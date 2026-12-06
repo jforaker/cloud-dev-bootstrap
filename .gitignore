@@ -1,0 +1,15 @@
+# Environment & secrets
+.env*
+*.key
+*.pem
+*.token
+*.secret
+
+# Tailscale & OpenCode runtime state
+tailscaled.state
+.opencode/
+
+# Databases & logs
+*.db
+*.sqlite*
+*.log
