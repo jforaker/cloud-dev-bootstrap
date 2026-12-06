@@ -1,0 +1,20 @@
+name: Shell Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Bash syntax check
+        run: bash -n bootstrap.sh status.sh pair.sh
+
+      - name: ShellCheck
+        run: shellcheck bootstrap.sh status.sh pair.sh

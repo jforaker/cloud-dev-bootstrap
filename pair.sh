@@ -10,6 +10,13 @@ die() {
   exit 1
 }
 
+validate_port() {
+  local port="$1"
+  if [[ ! "${port}" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+    die "Invalid port '${port}': must be an integer between 1 and 65535."
+  fi
+}
+
 command -v tailscale >/dev/null 2>&1 || die "tailscale is not installed."
 command -v opencode >/dev/null 2>&1 || die "opencode is not installed."
 
@@ -23,6 +30,7 @@ if [[ -z "${PORT}" ]]; then
   PORT="$(opencode service get port 2>/dev/null | tr -dc '0-9' || true)"
 fi
 PORT="${PORT:-${DEFAULT_PORT}}"
+validate_port "${PORT}"
 
 if ! opencode service status >/dev/null 2>&1; then
   die "OpenCode service is not running. Start it with 'opencode service start' or re-run './bootstrap.sh'."
