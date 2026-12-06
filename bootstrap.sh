@@ -244,9 +244,8 @@ start_and_verify_opencode() {
   fi
 
   # Wait briefly for the listener to come up
-  local attempt
   local http_code="000"
-  for attempt in $(seq 1 15); do
+  for _ in $(seq 1 15); do
     http_code="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
       -o /dev/null -w '%{http_code}' "http://${TS_IP}:${OPENCODE_PORT}" 2>/dev/null || true)"
     if [[ "${http_code}" == "200" ]]; then
