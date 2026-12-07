@@ -209,3 +209,19 @@ if command -v muse >/dev/null 2>&1; then
 else
   printf 'muse: not installed\n'
 fi
+
+section "Codex CLI"
+if command -v codex >/dev/null 2>&1; then
+  printf 'Binary:  %s\n' "$(command -v codex)"
+  printf 'Version: %s\n' "$(codex --version 2>/dev/null | head -n 1 || echo 'error reading version')"
+else
+  printf 'codex: not installed\n'
+fi
+
+section "Claude Code CLI"
+if command -v claude >/dev/null 2>&1; then
+  printf 'Binary:  %s\n' "$(command -v claude)"
+  printf 'Version: %s\n' "$(claude --version 2>/dev/null | head -n 1 || echo 'error reading version')"
+else
+  printf 'claude: not installed\n'
+fi

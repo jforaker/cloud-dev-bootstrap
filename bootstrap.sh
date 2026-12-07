@@ -23,6 +23,8 @@ T3_HEALTH_PATH="${T3_HEALTH_PATH:-/.well-known/t3/environment}"
 T3_AUTH_CHECK_PATH="${T3_AUTH_CHECK_PATH:-/api/orchestration/shell}"
 
 INSTALL_MUSE="${INSTALL_MUSE:-true}"
+INSTALL_CODEX="${INSTALL_CODEX:-true}"
+INSTALL_CLAUDE="${INSTALL_CLAUDE:-true}"
 
 TAILSCALE_SSH="${TAILSCALE_SSH:-true}"
 TAILSCALE_HOSTNAME="${TAILSCALE_HOSTNAME:-}"
@@ -553,6 +555,66 @@ install_muse() {
   log "Installed Muse Code CLI: $(muse --version | head -n 1)"
 }
 
+# 12. Install Codex CLI (@openai/codex) idempotently (interactive 'codex login --device-auth' is left to the user)
+install_codex() {
+  if command -v codex >/dev/null 2>&1 && codex --version >/dev/null 2>&1; then
+    log "Codex CLI already installed: $(codex --version | head -n 1)"
+    return
+  fi
+
+  local npm_prefix
+  npm_prefix="$(npm prefix -g 2>/dev/null || true)"
+  local npm_cmd=(npm)
+  if [[ -n "${npm_prefix}" && ! -w "${npm_prefix}" && "${EUID}" -ne 0 ]]; then
+    npm_cmd=(sudo npm)
+  fi
+
+  log "Installing @openai/codex globally..."
+  "${npm_cmd[@]}" install -g @openai/codex
+
+  if ! command -v codex >/dev/null 2>&1 || ! codex --version >/dev/null 2>&1; then
+    die "Failed to install a working @openai/codex binary ('codex')."
+  fi
+
+  log "Installed Codex CLI: $(codex --version | head -n 1)"
+}
+
+# 13. Install Claude Code CLI (@anthropic-ai/claude-code) idempotently (interactive 'claude auth login' is left to the user)
+install_claude() {
+  if command -v claude >/dev/null 2>&1 && claude --version >/dev/null 2>&1; then
+    log "Claude Code CLI already installed: $(claude --version | head -n 1)"
+    return
+  fi
+
+  local npm_major
+  npm_major="$(npm --version | cut -d. -f1)"
+
+  local npm_prefix
+  npm_prefix="$(npm prefix -g 2>/dev/null || true)"
+  local npm_cmd=(npm)
+  if [[ -n "${npm_prefix}" && ! -w "${npm_prefix}" && "${EUID}" -ne 0 ]]; then
+    npm_cmd=(sudo npm)
+  fi
+
+  if [[ "${npm_major}" =~ ^[0-9]+$ && "${npm_major}" -ge 12 ]]; then
+    log "npm v${npm_major} detected; installing @anthropic-ai/claude-code with --allow-scripts=@anthropic-ai/claude-code..."
+    "${npm_cmd[@]}" install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code
+  else
+    log "Installing @anthropic-ai/claude-code globally..."
+    "${npm_cmd[@]}" install -g @anthropic-ai/claude-code
+    if ! claude --version >/dev/null 2>&1; then
+      warn "claude --version failed (possible blocked postinstall); retrying with --allow-scripts=@anthropic-ai/claude-code..."
+      "${npm_cmd[@]}" install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code
+    fi
+  fi
+
+  if ! command -v claude >/dev/null 2>&1 || ! claude --version >/dev/null 2>&1; then
+    die "Failed to install a working @anthropic-ai/claude-code binary ('claude')."
+  fi
+
+  log "Installed Claude Code CLI: $(claude --version | head -n 1)"
+}
+
 main() {
   OPENCODE_CHANGED="false"
   T3_CHANGED="false"
@@ -591,6 +653,20 @@ main() {
     log "Run 'muse login' interactively on the host to authenticate Muse Code."
   else
     log "Skipping Muse Code CLI setup (INSTALL_MUSE=${INSTALL_MUSE})."
+  fi
+
+  if [[ "${INSTALL_CODEX}" == "true" ]]; then
+    install_codex
+    log "Run 'codex login --device-auth' interactively on the host to authenticate Codex."
+  else
+    log "Skipping Codex CLI setup (INSTALL_CODEX=${INSTALL_CODEX})."
+  fi
+
+  if [[ "${INSTALL_CLAUDE}" == "true" ]]; then
+    install_claude
+    log "Run 'claude auth login' interactively on the host to authenticate Claude Code."
+  else
+    log "Skipping Claude Code CLI setup (INSTALL_CLAUDE=${INSTALL_CLAUDE})."
   fi
 
   log "Bootstrap complete."
