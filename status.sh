@@ -4,8 +4,14 @@ set -euo pipefail
 # Read-only health and status check for the cloud dev environment.
 # Prints only explicitly allowlisted non-sensitive configuration fields.
 
+export PATH="${HOME}/.local/bin:${PATH}"
+
 OPENCODE_PORT="${OPENCODE_PORT:-49374}"
 OPENCODE_AUTH_CHECK_PATH="${OPENCODE_AUTH_CHECK_PATH:-/api/session}"
+T3_PORT_EXPLICIT="${T3_PORT:-}"
+T3_PORT="${T3_PORT:-3773}"
+T3_HEALTH_PATH="${T3_HEALTH_PATH:-/.well-known/t3/environment}"
+T3_AUTH_CHECK_PATH="${T3_AUTH_CHECK_PATH:-/api/projects}"
 CURL_CONNECT_TIMEOUT=5
 CURL_API_MAX_TIME=10
 
@@ -20,6 +26,11 @@ is_valid_port() {
 
 if ! is_valid_port "${OPENCODE_PORT}"; then
   printf 'ERROR: Invalid OPENCODE_PORT '\''%s'\'' (must be 1-65535).\n' "${OPENCODE_PORT}" >&2
+  exit 1
+fi
+
+if ! is_valid_port "${T3_PORT}"; then
+  printf 'ERROR: Invalid T3_PORT '\''%s'\'' (must be 1-65535).\n' "${T3_PORT}" >&2
   exit 1
 fi
 
@@ -86,7 +97,7 @@ else
   printf 'opencode: not installed\n'
 fi
 
-section "Socket & HTTP Check"
+section "OpenCode Socket & HTTP Check"
 if [[ -n "${TS_IP}" ]]; then
   printf 'Target:  http://%s:%s\n' "${TS_IP}" "${OPENCODE_PORT}"
   printf 'Socket:\n'
@@ -105,4 +116,62 @@ if [[ -n "${TS_IP}" ]]; then
   fi
 else
   printf 'Skipping socket/HTTP check: Tailscale IPv4 not available.\n'
+fi
+
+section "T3 Code"
+if [[ -z "${T3_PORT_EXPLICIT}" && -f "${HOME}/.config/systemd/user/t3code.service.d/port.conf" ]]; then
+  T3_DROPIN_PORT="$(sed -n 's/^Environment=T3CODE_PORT=//p' "${HOME}/.config/systemd/user/t3code.service.d/port.conf" 2>/dev/null | tr -dc '0-9' || true)"
+  if [[ -n "${T3_DROPIN_PORT}" ]] && is_valid_port "${T3_DROPIN_PORT}"; then
+    T3_PORT="${T3_DROPIN_PORT}"
+  fi
+fi
+
+if command -v t3 >/dev/null 2>&1; then
+  printf 'Version: %s\n' "$(t3 --version 2>/dev/null || echo 'error reading version')"
+
+  if command -v systemctl >/dev/null 2>&1; then
+    printf 't3code.service: %s\n' "$(systemctl --user is-active t3code.service 2>/dev/null || true)"
+  else
+    printf 't3code.service: systemctl unavailable\n'
+  fi
+
+  T3_STATUS_JSON="$(t3 status --json 2>/dev/null || true)"
+  T3_SVC_INSTALLED="unknown"
+  T3_SVC_VERSION="unknown"
+  T3_CONNECT_ENABLED="unknown"
+  T3_LAN_ENABLED="unknown"
+  if [[ -n "${T3_STATUS_JSON}" ]] && command -v jq >/dev/null 2>&1; then
+    T3_SVC_INSTALLED="$(printf '%s' "${T3_STATUS_JSON}" | jq -r 'if .service.installed == null then "unknown" else (.service.installed | tostring) end' 2>/dev/null || echo "unknown")"
+    T3_SVC_VERSION="$(printf '%s' "${T3_STATUS_JSON}" | jq -r 'if .service.installedVersion == null then "unknown" else (.service.installedVersion | tostring) end' 2>/dev/null || echo "unknown")"
+    T3_CONNECT_ENABLED="$(printf '%s' "${T3_STATUS_JSON}" | jq -r 'if .connect.enabled == null then "unknown" else (.connect.enabled | tostring) end' 2>/dev/null || echo "unknown")"
+    T3_LAN_ENABLED="$(printf '%s' "${T3_STATUS_JSON}" | jq -r 'if .lan.enabled == null then "unknown" else (.lan.enabled | tostring) end' 2>/dev/null || echo "unknown")"
+  fi
+
+  printf '\nStatus (allowlisted):\n'
+  printf '  service.installed:        %s\n' "${T3_SVC_INSTALLED}"
+  printf '  service.installedVersion: %s\n' "${T3_SVC_VERSION}"
+  printf '  connect.enabled:          %s\n' "${T3_CONNECT_ENABLED}"
+  printf '  lan.enabled:              %s\n' "${T3_LAN_ENABLED}"
+else
+  printf 't3: not installed\n'
+fi
+
+printf '\nSocket (:%s):\n' "${T3_PORT}"
+ss -tlnp 2>/dev/null | grep -E ":${T3_PORT}([[:space:]]|$)" || printf 'No matching listener found for :%s\n' "${T3_PORT}"
+
+if [[ -n "${TS_IP}" ]]; then
+  printf 'Target:  http://%s:%s\n' "${TS_IP}" "${T3_PORT}"
+  T3_HEALTH_CODE="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
+    -o /dev/null -w '%{http_code}' "http://${TS_IP}:${T3_PORT}${T3_HEALTH_PATH}" 2>/dev/null || true)"
+  printf 'Health (%s): %s\n' "${T3_HEALTH_PATH}" "${T3_HEALTH_CODE:-000}"
+
+  T3_AUTH_CODE="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
+    -o /dev/null -w '%{http_code}' "http://${TS_IP}:${T3_PORT}${T3_AUTH_CHECK_PATH}" 2>/dev/null || true)"
+  if [[ "${T3_AUTH_CODE}" == "401" || "${T3_AUTH_CODE}" == "403" ]]; then
+    printf 'Auth (%s): %s (unauthenticated rejected)\n' "${T3_AUTH_CHECK_PATH}" "${T3_AUTH_CODE}"
+  else
+    printf 'Auth (%s): %s (WARNING: expected 401 or 403)\n' "${T3_AUTH_CHECK_PATH}" "${T3_AUTH_CODE:-000}"
+  fi
+else
+  printf 'Skipping T3 Code HTTP check: Tailscale IPv4 not available.\n'
 fi

@@ -5,9 +5,11 @@
 *.token
 *.secret
 
-# Tailscale & OpenCode runtime state
+# Tailscale, OpenCode & T3 Code runtime state
 tailscaled.state
 .opencode/
+.t3/
+server-runtime.json
 
 # Databases & logs
 *.db

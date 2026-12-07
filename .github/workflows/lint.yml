@@ -13,6 +13,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check executable permissions
+        run: test -x bootstrap.sh && test -x status.sh && test -x pair.sh
+
       - name: Bash syntax check
         run: bash -n bootstrap.sh status.sh pair.sh
 

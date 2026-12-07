@@ -4,11 +4,24 @@ set -euo pipefail
 # Reusable, idempotent cloud development environment bootstrap for Ubuntu 24.04 LTS
 # (Google Antigravity VMs and standard Ubuntu 24.04 VPSes such as Hetzner Cloud).
 
+export PATH="${HOME}/.local/bin:${PATH}"
+
+INSTALL_OPENCODE="${INSTALL_OPENCODE:-true}"
 OPENCODE_VERSION="${OPENCODE_VERSION:-2.4.5}"
 OPENCODE_PORT="${OPENCODE_PORT:-49374}"
 OPENCODE_AUTH_CHECK_PATH="${OPENCODE_AUTH_CHECK_PATH:-/api/session}"
 OPENCODE_ROTATE_PASSWORD="${OPENCODE_ROTATE_PASSWORD:-false}"
 OPENCODE_FORCE_RESTART="${OPENCODE_FORCE_RESTART:-false}"
+
+INSTALL_T3="${INSTALL_T3:-true}"
+T3CODE_VERSION="${T3CODE_VERSION:-0.1.14}"
+T3_PORT="${T3_PORT:-3773}"
+T3_CONNECT="${T3_CONNECT:-false}"
+T3_BROWSER_SETUP="${T3_BROWSER_SETUP:-false}"
+T3_FORCE_RESTART="${T3_FORCE_RESTART:-false}"
+T3_HEALTH_PATH="${T3_HEALTH_PATH:-/.well-known/t3/environment}"
+T3_AUTH_CHECK_PATH="${T3_AUTH_CHECK_PATH:-/api/projects}"
+
 TAILSCALE_SSH="${TAILSCALE_SSH:-true}"
 TAILSCALE_HOSTNAME="${TAILSCALE_HOSTNAME:-}"
 
@@ -36,10 +49,25 @@ die() {
 }
 
 validate_port() {
-  local port="$1"
+  local name="$1"
+  local port="$2"
   if [[ ! "${port}" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
-    die "Invalid OPENCODE_PORT '${port}': must be an integer between 1 and 65535."
+    die "Invalid ${name} '${port}': must be an integer between 1 and 65535."
   fi
+}
+
+ensure_local_bin_path() {
+  mkdir -p "${HOME}/.local/bin"
+
+  local rc_file
+  for rc_file in "${HOME}/.profile" "${HOME}/.bashrc"; do
+    if [[ -f "${rc_file}" ]] && grep -Fq '.local/bin' "${rc_file}"; then
+      continue
+    fi
+    # shellcheck disable=SC2016
+    printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "${rc_file}"
+    log "Added ~/.local/bin to PATH in ${rc_file}."
+  done
 }
 
 # 1. Detect OS and architecture
@@ -192,7 +220,7 @@ install_opencode() {
     die "Failed to install a working ${pkg_spec} binary."
   fi
 
-  CONFIG_CHANGED="true"
+  OPENCODE_CHANGED="true"
   log "Installed OpenCode CLI: $(opencode --version)"
 }
 
@@ -206,7 +234,7 @@ configure_opencode() {
   if [[ "${current_hostname}" != "${TS_IP}" ]]; then
     log "Setting OpenCode hostname to ${TS_IP}..."
     opencode service set hostname "${TS_IP}"
-    CONFIG_CHANGED="true"
+    OPENCODE_CHANGED="true"
   else
     log "OpenCode hostname already set to ${TS_IP}."
   fi
@@ -214,7 +242,7 @@ configure_opencode() {
   if [[ "${current_port}" != "${OPENCODE_PORT}" ]]; then
     log "Setting OpenCode port to ${OPENCODE_PORT}..."
     opencode service set port "${OPENCODE_PORT}"
-    CONFIG_CHANGED="true"
+    OPENCODE_CHANGED="true"
   else
     log "OpenCode port already set to ${OPENCODE_PORT}."
   fi
@@ -239,14 +267,14 @@ configure_opencode() {
 
   opencode service set password "${opencode_password}"
   unset opencode_password
-  CONFIG_CHANGED="true"
+  OPENCODE_CHANGED="true"
   log "Generated and applied a new random OpenCode service password (not printed)."
 }
 
 # 7. Start or restart OpenCode only when needed, then verify socket, HTTP 200, and auth enforcement
 start_and_verify_opencode() {
   if opencode service status >/dev/null 2>&1; then
-    if [[ "${CONFIG_CHANGED}" == "true" || "${OPENCODE_FORCE_RESTART}" == "true" ]]; then
+    if [[ "${OPENCODE_CHANGED}" == "true" || "${OPENCODE_FORCE_RESTART}" == "true" ]]; then
       log "Restarting OpenCode service to apply changes..."
       opencode service restart
     else
@@ -293,23 +321,181 @@ start_and_verify_opencode() {
   fi
 }
 
-# 8. Print a local one-time pairing URL (never --remote)
+# 8. Install pinned T3 Code CLI
+install_t3() {
+  local installed_version=""
+
+  if command -v t3 >/dev/null 2>&1; then
+    installed_version="$(t3 --version 2>/dev/null || true)"
+    if [[ -n "${installed_version}" && "${installed_version}" == *"${T3CODE_VERSION}"* ]]; then
+      log "T3 Code CLI already at pinned version: ${installed_version}"
+      return
+    fi
+  fi
+
+  log "Installing T3 Code CLI v${T3CODE_VERSION}..."
+  curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_DOWNLOAD_MAX_TIME}" \
+    https://t3.codes/install.sh | T3CODE_VERSION="${T3CODE_VERSION}" sh
+
+  if ! command -v t3 >/dev/null 2>&1 || ! t3 --version >/dev/null 2>&1; then
+    die "Failed to install a working T3 Code CLI (v${T3CODE_VERSION})."
+  fi
+
+  T3_CHANGED="true"
+  log "Installed T3 Code CLI: $(t3 --version)"
+}
+
+# 9. Configure T3 Code service idempotently, optional browser setup, and verify socket/health/auth
+setup_and_verify_t3() {
+  local status_json=""
+  status_json="$(t3 status --json 2>/dev/null || true)"
+
+  local svc_installed="false"
+  local lan_enabled="false"
+  local connect_enabled="false"
+  if [[ -n "${status_json}" ]]; then
+    svc_installed="$(printf '%s' "${status_json}" | jq -r 'if .service.installed == null then "false" else (.service.installed | tostring) end' 2>/dev/null || printf 'false')"
+    lan_enabled="$(printf '%s' "${status_json}" | jq -r 'if .lan.enabled == null then "false" else (.lan.enabled | tostring) end' 2>/dev/null || printf 'false')"
+    connect_enabled="$(printf '%s' "${status_json}" | jq -r 'if .connect.enabled == null then "false" else (.connect.enabled | tostring) end' 2>/dev/null || printf 'false')"
+  fi
+
+  local dropin_dir="${HOME}/.config/systemd/user/t3code.service.d"
+  local dropin_file="${dropin_dir}/port.conf"
+  if [[ "${T3_PORT}" != "3773" ]]; then
+    local desired_dropin
+    desired_dropin="$(printf '[Service]\nEnvironment=T3CODE_PORT=%s\n' "${T3_PORT}")"
+    local current_dropin=""
+    if [[ -f "${dropin_file}" ]]; then
+      current_dropin="$(cat "${dropin_file}")"
+    fi
+    if [[ "${current_dropin}" != "${desired_dropin}" ]]; then
+      mkdir -p "${dropin_dir}"
+      printf '%s\n' "${desired_dropin}" > "${dropin_file}"
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user daemon-reload
+      fi
+      T3_CHANGED="true"
+      log "Configured T3 Code port override (${T3_PORT}) in ${dropin_file}."
+    else
+      log "T3 Code port override already set to ${T3_PORT}."
+    fi
+  elif [[ -f "${dropin_file}" ]]; then
+    rm -f "${dropin_file}"
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user daemon-reload
+    fi
+    T3_CHANGED="true"
+    log "Removed T3 Code port override ${dropin_file} (restoring default port 3773)."
+  fi
+
+  local desired_connect="false"
+  local connect_flag="--no-connect"
+  if [[ "${T3_CONNECT}" == "true" ]]; then
+    desired_connect="true"
+    connect_flag="--connect"
+  fi
+
+  if [[ "${svc_installed}" != "true" || "${lan_enabled}" != "true" || "${connect_enabled}" != "${desired_connect}" ]]; then
+    log "Configuring T3 Code service: t3 up --lan ${connect_flag} --yes"
+    t3 up --lan "${connect_flag}" --yes
+    if [[ "${svc_installed}" == "true" && ( "${T3_CHANGED}" == "true" || "${T3_FORCE_RESTART}" == "true" ) ]]; then
+      log "Restarting T3 Code service to apply changes..."
+      t3 service restart
+    elif [[ "${T3_FORCE_RESTART}" == "true" ]]; then
+      log "Restarting T3 Code service (T3_FORCE_RESTART=true)..."
+      t3 service restart
+    fi
+  elif [[ "${T3_CHANGED}" == "true" || "${T3_FORCE_RESTART}" == "true" ]]; then
+    log "Restarting T3 Code service to apply changes..."
+    t3 service restart
+  elif command -v systemctl >/dev/null 2>&1 && ! systemctl --user is-active --quiet t3code.service 2>/dev/null; then
+    log "Starting stopped T3 Code service..."
+    systemctl --user start t3code.service
+  else
+    log "T3 Code service already running with matching config; preserving active sessions."
+  fi
+
+  if [[ "${T3_BROWSER_SETUP}" == "true" ]]; then
+    log "Running T3 Code browser setup (Chromium sandbox + fonts/libs)..."
+    t3 browser setup
+  fi
+
+  # Wait briefly for T3 Code listener to come up
+  local health_url="http://${TS_IP}:${T3_PORT}${T3_HEALTH_PATH}"
+  local http_code="000"
+  for _ in $(seq 1 15); do
+    http_code="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
+      -o /dev/null -w '%{http_code}' "${health_url}" 2>/dev/null || true)"
+    if [[ "${http_code}" == "200" ]]; then
+      break
+    fi
+    sleep 1
+  done
+
+  log "Verifying T3 Code listening socket on :${T3_PORT}..."
+  if ss -tlnp 2>/dev/null | grep -E ":${T3_PORT}([[:space:]]|$)" >/dev/null 2>&1; then
+    ss -tlnp 2>/dev/null | grep -E ":${T3_PORT}([[:space:]]|$)"
+  else
+    warn "Socket :${T3_PORT} not found in 'ss -tlnp' output."
+  fi
+
+  if [[ "${http_code}" == "200" ]]; then
+    log "T3 Code health check passed: ${health_url} returned ${http_code}."
+  else
+    die "T3 Code health check failed: ${health_url} returned ${http_code} (expected 200)."
+  fi
+
+  # Verify protected API endpoint rejects unauthenticated requests
+  local auth_url="http://${TS_IP}:${T3_PORT}${T3_AUTH_CHECK_PATH}"
+  local auth_code
+  auth_code="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
+    -o /dev/null -w '%{http_code}' "${auth_url}" 2>/dev/null || true)"
+  if [[ "${auth_code}" == "401" || "${auth_code}" == "403" ]]; then
+    log "T3 Code auth check passed: unauthenticated GET ${auth_url} rejected with HTTP ${auth_code}."
+  else
+    die "T3 Code auth check failed: unauthenticated GET ${auth_url} returned HTTP ${auth_code} (expected 401 or 403)."
+  fi
+}
+
+# 10. Print local one-time OpenCode pairing URL (never --remote)
 print_pairing_url() {
-  log "Generating local one-time pairing URL (Tailscale-only, no --remote tunnel)..."
+  log "Generating local one-time OpenCode pairing URL (Tailscale-only, no --remote tunnel)..."
   opencode pair --url "http://${TS_IP}:${OPENCODE_PORT}"
 }
 
 main() {
-  CONFIG_CHANGED="false"
-  validate_port "${OPENCODE_PORT}"
+  OPENCODE_CHANGED="false"
+  T3_CHANGED="false"
+
+  validate_port "OPENCODE_PORT" "${OPENCODE_PORT}"
+  validate_port "T3_PORT" "${T3_PORT}"
+  if [[ "${INSTALL_OPENCODE}" == "true" && "${INSTALL_T3}" == "true" && "${OPENCODE_PORT}" == "${T3_PORT}" ]]; then
+    die "OPENCODE_PORT and T3_PORT cannot be the same (${OPENCODE_PORT}) when both OpenCode and T3 Code are enabled."
+  fi
+
   detect_platform
+  ensure_local_bin_path
   install_dev_tools
   install_node
   setup_tailscale
-  install_opencode
-  configure_opencode
-  start_and_verify_opencode
-  print_pairing_url
+
+  if [[ "${INSTALL_OPENCODE}" == "true" ]]; then
+    install_opencode
+    configure_opencode
+    start_and_verify_opencode
+    print_pairing_url
+  else
+    log "Skipping OpenCode setup (INSTALL_OPENCODE=${INSTALL_OPENCODE})."
+  fi
+
+  if [[ "${INSTALL_T3}" == "true" ]]; then
+    install_t3
+    setup_and_verify_t3
+    log "Run './pair.sh t3' to generate a one-time T3 Code pairing URL over Tailscale."
+  else
+    log "Skipping T3 Code setup (INSTALL_T3=${INSTALL_T3})."
+  fi
+
   log "Bootstrap complete."
 }
 
