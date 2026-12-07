@@ -22,6 +22,8 @@ T3_FORCE_RESTART="${T3_FORCE_RESTART:-false}"
 T3_HEALTH_PATH="${T3_HEALTH_PATH:-/.well-known/t3/environment}"
 T3_AUTH_CHECK_PATH="${T3_AUTH_CHECK_PATH:-/api/orchestration/shell}"
 
+INSTALL_MUSE="${INSTALL_MUSE:-true}"
+
 TAILSCALE_SSH="${TAILSCALE_SSH:-true}"
 TAILSCALE_HOSTNAME="${TAILSCALE_HOSTNAME:-}"
 
@@ -533,6 +535,24 @@ print_pairing_url() {
   opencode pair --url "http://${TS_IP}:${OPENCODE_PORT}"
 }
 
+# 11. Install Muse Code CLI idempotently (interactive 'muse login' is left to the user)
+install_muse() {
+  if command -v muse >/dev/null 2>&1 && muse --version >/dev/null 2>&1; then
+    log "Muse Code CLI already installed: $(muse --version | head -n 1)"
+    return
+  fi
+
+  log "Installing Muse Code CLI..."
+  curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_DOWNLOAD_MAX_TIME}" \
+    https://dev.meta.ai/install.sh | bash
+
+  if ! command -v muse >/dev/null 2>&1 || ! muse --version >/dev/null 2>&1; then
+    die "Failed to install a working Muse Code CLI binary ('muse')."
+  fi
+
+  log "Installed Muse Code CLI: $(muse --version | head -n 1)"
+}
+
 main() {
   OPENCODE_CHANGED="false"
   T3_CHANGED="false"
@@ -564,6 +584,13 @@ main() {
     log "Run './pair.sh t3' to generate a one-time T3 Code pairing URL over Tailscale."
   else
     log "Skipping T3 Code setup (INSTALL_T3=${INSTALL_T3})."
+  fi
+
+  if [[ "${INSTALL_MUSE}" == "true" ]]; then
+    install_muse
+    log "Run 'muse login' interactively on the host to authenticate Muse Code."
+  else
+    log "Skipping Muse Code CLI setup (INSTALL_MUSE=${INSTALL_MUSE})."
   fi
 
   log "Bootstrap complete."

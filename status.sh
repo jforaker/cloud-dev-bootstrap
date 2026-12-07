@@ -201,3 +201,11 @@ if [[ -n "${T3_BIND_HOST}" ]]; then
 else
   printf 'Skipping T3 Code socket/HTTP check: bind host not available.\n'
 fi
+
+section "Muse Code"
+if command -v muse >/dev/null 2>&1; then
+  printf 'Binary:  %s\n' "$(command -v muse)"
+  printf 'Version: %s\n' "$(muse --version 2>/dev/null | head -n 1 || echo 'error reading version')"
+else
+  printf 'muse: not installed\n'
+fi

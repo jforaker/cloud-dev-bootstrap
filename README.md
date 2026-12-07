@@ -24,9 +24,9 @@ Reusable, idempotent bootstrap for a private Ubuntu 24.04 LTS cloud development 
 
 | File | Purpose |
 | --- | --- |
-| [`.gitignore`](.gitignore) | Excludes secrets (`.env*`, `*.key`, `*.pem`, `*.token`, `*.secret`), runtime state (`tailscaled.state`, `.opencode/`, `.t3/`, `server-runtime.json`), databases (`*.db`, `*.sqlite*`), and `*.log`. |
-| [`bootstrap.sh`](bootstrap.sh) | Idempotent setup script: validates `OPENCODE_PORT` and `T3_PORT` (and rejects identical ports when both are enabled), ensures `~/.local/bin` is on `PATH` (persisted in `~/.profile` and `~/.bashrc`), installs missing base dev tools (`curl`, `git`, `jq`, `tmux`, `openssl`, `iproute2`, `gnupg`) and Node.js 22 LTS, installs/starts Tailscale (`--ssh` enabled by default, optional `--hostname`), installs and configures pinned `@opencode/cli@2.4.5` (gated by `INSTALL_OPENCODE`) and exact-pinned T3 Code `v0.1.14` (gated by `INSTALL_T3`, enabling systemd user lingering via `loginctl enable-linger`, writing `~/.config/systemd/user/t3code.service.d/override.conf` for private-only `T3CODE_HOST` + `T3CODE_PORT`, and optional `t3 browser setup`), avoids unnecessary restarts of healthy services, enforces exact bind-address socket checks (rejecting `0.0.0.0`/`[::]`), verifies HTTP health + unauthenticated `401`/`403` rejection, and prints a local OpenCode pairing URL. |
-| [`status.sh`](status.sh) | Read-only diagnostics: OS/arch, uptime, CPU/RAM/disk, `tailscaled` state, Tailscale IPv4/IPv6 + `tailscale status`, OpenCode version/service/allowlisted config/exact-bind socket/HTTP/auth check, and T3 Code version/`t3code.service` active & enabled state/user linger state/allowlisted `t3 status --json` fields/exact-bind socket/`/.well-known/t3/environment`/`/api/orchestration/shell` auth check. Never prints secrets or tokens. |
+| [`.gitignore`](.gitignore) | Excludes secrets (`.env*`, `*.key`, `*.pem`, `*.token`, `*.secret`), runtime state (`tailscaled.state`, `.opencode/`, `.t3/`, `.muse/`, `server-runtime.json`), databases (`*.db`, `*.sqlite*`), and `*.log`. |
+| [`bootstrap.sh`](bootstrap.sh) | Idempotent setup script: validates `OPENCODE_PORT` and `T3_PORT` (and rejects identical ports when both are enabled), ensures `~/.local/bin` is on `PATH` (persisted in `~/.profile` and `~/.bashrc`), installs missing base dev tools (`curl`, `git`, `jq`, `tmux`, `openssl`, `iproute2`, `gnupg`) and Node.js 22 LTS, installs/starts Tailscale (`--ssh` enabled by default, optional `--hostname`), installs and configures pinned `@opencode/cli@2.4.5` (gated by `INSTALL_OPENCODE`) and exact-pinned T3 Code `v0.1.14` (gated by `INSTALL_T3`, enabling systemd user lingering via `loginctl enable-linger`, writing `~/.config/systemd/user/t3code.service.d/override.conf` for private-only `T3CODE_HOST` + `T3CODE_PORT`, and optional `t3 browser setup`), installs optional Muse Code CLI (`muse`, gated by `INSTALL_MUSE`), avoids unnecessary restarts of healthy services, enforces exact bind-address socket checks (rejecting `0.0.0.0`/`[::]`), verifies HTTP health + unauthenticated `401`/`403` rejection, and prints a local OpenCode pairing URL. |
+| [`status.sh`](status.sh) | Read-only diagnostics: OS/arch, uptime, CPU/RAM/disk, `tailscaled` state, Tailscale IPv4/IPv6 + `tailscale status`, OpenCode version/service/allowlisted config/exact-bind socket/HTTP/auth check, T3 Code version/`t3code.service` active & enabled state/user linger state/allowlisted `t3 status --json` fields/exact-bind socket/`/.well-known/t3/environment`/`/api/orchestration/shell` auth check, and Muse Code CLI binary/version check. Never prints secrets or tokens. |
 | [`pair.sh`](pair.sh) | Accepts optional target `opencode` (default) or `t3`. For `opencode`, generates a local one-time pairing URL over Tailscale (`--url`, never `--remote`). For `t3`, runs `t3 pair --ttl "${T3_PAIR_TTL:-15m}"`, parses `Token:`, and prints the Tailscale-rewritten Browser URL (`http://<ts-ip>:<port>/pair#token=<token>`), `t3code://pair?pairingUrl=...` app link, and token. |
 | [`.github/workflows/lint.yml`](.github/workflows/lint.yml) | Verifies executable permissions (`test -x`), runs `bash -n` individually on each script, and runs `shellcheck` on `bootstrap.sh`, `status.sh`, and `pair.sh` on every push and pull request to `main`. |
 
@@ -62,6 +62,9 @@ cd cloud-dev-bootstrap
 - `T3_HEALTH_PATH` — Unauthenticated health endpoint checked for HTTP `200` (default: `/.well-known/t3/environment`)
 - `T3_AUTH_CHECK_PATH` — Protected API path checked for `401`/`403` without credentials (default: `/api/orchestration/shell`)
 - `T3_PAIR_TTL` — Pairing token TTL passed to `t3 pair --ttl` by `./pair.sh t3` (default: `15m`)
+
+#### Muse Code
+- `INSTALL_MUSE` — Install and verify the Muse Code CLI (`muse`) via `https://dev.meta.ai/install.sh` (default: `true`; installs to `~/.local/bin/muse`; `muse login` remains interactive)
 
 If Tailscale is not yet authenticated, `bootstrap.sh` runs `sudo tailscale up --ssh` and prints an authentication URL to complete in your browser. Re-running `./bootstrap.sh` is idempotent: it preserves existing Tailscale auth, OpenCode password, and active OpenCode / T3 Code sessions unless config/version changes or `*_FORCE_RESTART=true` is set.
 
@@ -140,8 +143,11 @@ Authenticate coding-agent and model providers interactively on the host after bo
   ```
 - **Antigravity**:
   Sign in interactively via the Antigravity CLI on the host (or configure the provider under T3 Code **Settings → Providers**).
-- **Muse**:
-  Sign in interactively via the Muse CLI on the host (or configure the provider under T3 Code **Settings → Providers**).
+- **Muse** (Muse Code):
+  ```bash
+  muse login
+  ```
+  Uses interactive headless device-code authentication (never store or automate Meta credentials/API keys). In T3 Code (**Settings → Providers**), if Muse Code is not auto-detected, set the **Binary path** to `~/.local/bin/muse`.
 
 Local credentials and runtime state are stored outside this git repository:
 
@@ -153,7 +159,7 @@ Local credentials and runtime state are stored outside this git repository:
   - User data, SQLite DB, service env, runtime metadata: `~/.t3/` (`userdata/`, `service.env`, `server-runtime.json`)
   - Optional port override drop-in: `~/.config/systemd/user/t3code.service.d/port.conf`
   - Repo-local `.t3/` and `server-runtime.json` are ignored by `.gitignore`
-- **Other provider CLIs**: Stored in their respective home/XDG directories (e.g. `~/.codex/`, `~/.claude/`).
+- **Other provider CLIs**: Stored in their respective home/XDG directories (e.g. `~/.codex/`, `~/.claude/`, `~/.muse/`); repo-local `.muse/` is ignored by `.gitignore`.
 
 ## Private Dev Server Previews Over Tailscale
 
