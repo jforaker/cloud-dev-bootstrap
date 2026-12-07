@@ -6,7 +6,7 @@ Reusable, idempotent bootstrap for a private Ubuntu 24.04 LTS cloud development 
 
 - **No public ports**:
   - **OpenCode** binds exclusively to the machine's dynamic Tailscale IPv4 address (`tailscale ip -4`), never `0.0.0.0`.
-  - **T3 Code** runs with `t3 up --lan --no-connect --yes` by default so it stays off public relays unless you explicitly opt in to T3 Connect (`T3_CONNECT=true`), and on a VPS `ufw` locks all ingress to `tailscale0`.
+  - **T3 Code** never uses `t3 up --lan` (which binds `0.0.0.0` on all interfaces, including public VPS NICs). Instead, `bootstrap.sh` runs `t3 up --no-lan --no-connect --yes` and configures `~/.config/systemd/user/t3code.service.d/override.conf` with `T3CODE_HOST=<tailscale-ip>` (or `T3CODE_HOST=127.0.0.1` when `T3_CONNECT=true`, since T3 Connect's local tunnel forwards to loopback). Both `bootstrap.sh` and `status.sh` verify the exact bound address in `ss -tlnp` and reject wildcard (`0.0.0.0` / `[::]`) listeners.
 - **No `--remote` tunnels or Tailscale Funnel**:
   - OpenCode pairing always uses `opencode pair --url "http://${TS_IP}:${PORT}"` (never `--remote`).
   - T3 Code pairing rewrites links to your Tailscale IPv4 (`./pair.sh t3`) or uses private Tailscale HTTPS (`t3 pair --tailscale`). **Never** enable Tailscale Funnel, which would expose T3 Code to the public internet.
@@ -14,9 +14,9 @@ Reusable, idempotent bootstrap for a private Ubuntu 24.04 LTS cloud development 
   - OpenCode `2.4.5` generates a service password on first install, which `bootstrap.sh` preserves unless `OPENCODE_ROTATE_PASSWORD=true` is set; if unset, `bootstrap.sh` generates a random 24-character alphanumeric password without ever printing it.
   - T3 Code uses one-time pairing links/tokens (no static password); pairing tokens are never logged by `bootstrap.sh` or `status.sh`.
 - **Explicit allowlist in status output**: `status.sh` prints only explicitly allowlisted non-sensitive fields (`hostname`, `port`, and password state for OpenCode; `service.installed`, `service.installedVersion`, `connect.enabled`, and `lan.enabled` for T3 Code). It never prints tokens, passwords, or secrets.
-- **Auth enforcement verification**: Both `bootstrap.sh` and `status.sh` verify unauthenticated health endpoints and confirm that unauthenticated requests to protected API endpoints are rejected with HTTP `401` or `403`:
+- **Auth enforcement verification**: Both `bootstrap.sh` and `status.sh` verify unauthenticated health endpoints and confirm that unauthenticated requests to genuine protected API endpoints are rejected with HTTP `401` or `403`:
   - OpenCode: `GET /` -> `200`, `GET /api/session` -> `401`/`403`
-  - T3 Code: `GET /.well-known/t3/environment` -> `200`, `GET /api/projects` -> `401`/`403`
+  - T3 Code: `GET /.well-known/t3/environment` -> `200`, `GET /api/orchestration/shell` -> `401`/`403` (returns `200` with a valid bearer token from `t3 auth session issue`)
 - **Chromium sandboxing preserved**: On Ubuntu 24.04 LTS, T3 Code's built-in browser setup uses the official `t3 browser setup` (AppArmor profile + required fonts/libs) rather than disabling Chromium sandboxing (`T3CODE_SERVER_BROWSER_SANDBOX=0`). Never run T3 Code as root.
 - **No lifecycle bypasses**: Respects the host VM's normal lifecycle and controls.
 
@@ -25,10 +25,10 @@ Reusable, idempotent bootstrap for a private Ubuntu 24.04 LTS cloud development 
 | File | Purpose |
 | --- | --- |
 | [`.gitignore`](.gitignore) | Excludes secrets (`.env*`, `*.key`, `*.pem`, `*.token`, `*.secret`), runtime state (`tailscaled.state`, `.opencode/`, `.t3/`, `server-runtime.json`), databases (`*.db`, `*.sqlite*`), and `*.log`. |
-| [`bootstrap.sh`](bootstrap.sh) | Idempotent setup script: validates `OPENCODE_PORT` and `T3_PORT` (and rejects identical ports when both are enabled), ensures `~/.local/bin` is on `PATH` (persisted in `~/.profile` and `~/.bashrc`), installs missing base dev tools (`curl`, `git`, `jq`, `tmux`, `openssl`, `iproute2`, `gnupg`) and Node.js 22 LTS, installs/starts Tailscale (`--ssh` enabled by default, optional `--hostname`), installs and configures pinned `@opencode/cli@2.4.5` (gated by `INSTALL_OPENCODE`) and pinned T3 Code `v0.1.14` (gated by `INSTALL_T3`, with optional systemd port drop-in and `t3 browser setup`), avoids unnecessary restarts of healthy services, verifies sockets + HTTP health + unauthenticated `401`/`403` rejection, and prints a local OpenCode pairing URL. |
-| [`status.sh`](status.sh) | Read-only diagnostics: OS/arch, uptime, CPU/RAM/disk, `tailscaled` state, Tailscale IPv4/IPv6 + `tailscale status`, OpenCode version/service/allowlisted config/socket/HTTP/auth check, and T3 Code version/`t3code.service` state/allowlisted `t3 status --json` fields/socket/`/.well-known/t3/environment`/`/api/projects` auth check. Never prints secrets or tokens. |
+| [`bootstrap.sh`](bootstrap.sh) | Idempotent setup script: validates `OPENCODE_PORT` and `T3_PORT` (and rejects identical ports when both are enabled), ensures `~/.local/bin` is on `PATH` (persisted in `~/.profile` and `~/.bashrc`), installs missing base dev tools (`curl`, `git`, `jq`, `tmux`, `openssl`, `iproute2`, `gnupg`) and Node.js 22 LTS, installs/starts Tailscale (`--ssh` enabled by default, optional `--hostname`), installs and configures pinned `@opencode/cli@2.4.5` (gated by `INSTALL_OPENCODE`) and exact-pinned T3 Code `v0.1.14` (gated by `INSTALL_T3`, enabling systemd user lingering via `loginctl enable-linger`, writing `~/.config/systemd/user/t3code.service.d/override.conf` for private-only `T3CODE_HOST` + `T3CODE_PORT`, and optional `t3 browser setup`), avoids unnecessary restarts of healthy services, enforces exact bind-address socket checks (rejecting `0.0.0.0`/`[::]`), verifies HTTP health + unauthenticated `401`/`403` rejection, and prints a local OpenCode pairing URL. |
+| [`status.sh`](status.sh) | Read-only diagnostics: OS/arch, uptime, CPU/RAM/disk, `tailscaled` state, Tailscale IPv4/IPv6 + `tailscale status`, OpenCode version/service/allowlisted config/exact-bind socket/HTTP/auth check, and T3 Code version/`t3code.service` active & enabled state/user linger state/allowlisted `t3 status --json` fields/exact-bind socket/`/.well-known/t3/environment`/`/api/orchestration/shell` auth check. Never prints secrets or tokens. |
 | [`pair.sh`](pair.sh) | Accepts optional target `opencode` (default) or `t3`. For `opencode`, generates a local one-time pairing URL over Tailscale (`--url`, never `--remote`). For `t3`, runs `t3 pair --ttl "${T3_PAIR_TTL:-15m}"`, parses `Token:`, and prints the Tailscale-rewritten Browser URL (`http://<ts-ip>:<port>/pair#token=<token>`), `t3code://pair?pairingUrl=...` app link, and token. |
-| [`.github/workflows/lint.yml`](.github/workflows/lint.yml) | Verifies executable permissions (`test -x`) and runs `bash -n` and `shellcheck` on `bootstrap.sh`, `status.sh`, and `pair.sh` on every push and pull request to `main`. |
+| [`.github/workflows/lint.yml`](.github/workflows/lint.yml) | Verifies executable permissions (`test -x`), runs `bash -n` individually on each script, and runs `shellcheck` on `bootstrap.sh`, `status.sh`, and `pair.sh` on every push and pull request to `main`. |
 
 ## Bootstrapping a Fresh Machine
 
@@ -54,13 +54,13 @@ cd cloud-dev-bootstrap
 
 #### T3 Code
 - `INSTALL_T3` — Install, configure, and verify T3 Code (default: `true`)
-- `T3CODE_VERSION` — T3 Code CLI version to install via `https://t3.codes/install.sh` (default: `0.1.14`)
-- `T3_PORT` — T3 Code listen port, `1–65535` (default: `3773`; non-default values write a systemd user drop-in at `~/.config/systemd/user/t3code.service.d/port.conf` with `Environment=T3CODE_PORT=<port>` and run `systemctl --user daemon-reload`)
-- `T3_CONNECT` — Pass `--connect` instead of `--no-connect` to `t3 up` to enable T3 Connect relay access (default: `false`)
+- `T3CODE_VERSION` — Exact T3 Code CLI version to install and verify via `https://t3.codes/install.sh` (default: `0.1.14`)
+- `T3_PORT` — T3 Code listen port, `1–65535` (default: `3773`; written alongside private `T3CODE_HOST` in `~/.config/systemd/user/t3code.service.d/override.conf`)
+- `T3_CONNECT` — Pass `--connect` instead of `--no-connect` to `t3 up` to enable T3 Connect relay access (default: `false`; when `true`, binds `T3CODE_HOST=127.0.0.1` so T3 Connect's local tunnel reaches loopback without exposing public NICs)
 - `T3_BROWSER_SETUP` — Set to `true` to run `t3 browser setup` for Ubuntu 24.04 Chromium sandboxing + fonts/libs (default: `false`)
 - `T3_FORCE_RESTART` — Set to `true` to restart `t3code.service` even when version/config is unchanged (default: `false`)
 - `T3_HEALTH_PATH` — Unauthenticated health endpoint checked for HTTP `200` (default: `/.well-known/t3/environment`)
-- `T3_AUTH_CHECK_PATH` — Protected API path checked for `401`/`403` without credentials (default: `/api/projects`)
+- `T3_AUTH_CHECK_PATH` — Protected API path checked for `401`/`403` without credentials (default: `/api/orchestration/shell`)
 - `T3_PAIR_TTL` — Pairing token TTL passed to `t3 pair --ttl` by `./pair.sh t3` (default: `15m`)
 
 If Tailscale is not yet authenticated, `bootstrap.sh` runs `sudo tailscale up --ssh` and prints an authentication URL to complete in your browser. Re-running `./bootstrap.sh` is idempotent: it preserves existing Tailscale auth, OpenCode password, and active OpenCode / T3 Code sessions unless config/version changes or `*_FORCE_RESTART=true` is set.
@@ -206,6 +206,6 @@ For an always-on cloud dev box with persistent disk and predictable uptime:
 
 - **Fresh Hetzner Ubuntu 24.04 VPS**: End-to-end execution on a brand-new Hetzner Cloud Ubuntu 24.04 VPS (including NodeSource 22.x installation, `loginctl enable-linger`, `t3 browser setup`, `ufw` lockdown to `tailscale0`, and disabling public `sshd`) should be verified interactively before disabling public `sshd`.
 - **OpenCode `service get` & auth endpoint**: `bootstrap.sh` and `status.sh` verify `@opencode/cli@2.4.5` via `opencode service get <key>` (`hostname`, `port`, `password`) and check that unauthenticated `GET /api/session` is rejected with HTTP `401` or `403`. If you override `OPENCODE_VERSION`, verify `OPENCODE_AUTH_CHECK_PATH` against that version's API.
-- **T3 Code CLI & endpoints (`v0.1.14`)**: `bootstrap.sh`, `status.sh`, and `pair.sh` target T3 Code `v0.1.14` (`t3 status --json`, `t3 up --lan --no-connect --yes`, `t3 service restart`, `t3 pair --ttl`, `GET /.well-known/t3/environment` -> `200`, `GET /api/projects` -> `401`/`403`). If you override `T3CODE_VERSION`, verify these flags and endpoints against that version.
+- **T3 Code CLI & endpoints (`v0.1.14`)**: `bootstrap.sh`, `status.sh`, and `pair.sh` target T3 Code `v0.1.14` (`t3 status --json`, `t3 up --no-lan --no-connect --yes`, `T3CODE_HOST` + `T3CODE_PORT` via `~/.config/systemd/user/t3code.service.d/override.conf`, `t3 service restart`, `t3 pair --ttl`, `GET /.well-known/t3/environment` -> `200`, `GET /api/orchestration/shell` -> `401`/`403` unauthenticated and `200` with a valid bearer token). If you override `T3CODE_VERSION`, verify these flags and endpoints against that version.
 - **Credential storage paths**: XDG paths (`~/.local/share/opencode/auth.json`, `~/.config/opencode/`, `~/.t3/`) reflect standard Linux layouts; verify on your live host if custom `XDG_*` or `--base-dir` settings are used.
 - **Non-Ubuntu 24.04 / ARM64 hosts**: Scripts are written for Ubuntu 24.04 LTS (`x86_64`); other Debian/Ubuntu releases or `aarch64` VPSes are untested.

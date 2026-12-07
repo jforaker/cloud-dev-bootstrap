@@ -11,7 +11,7 @@ OPENCODE_AUTH_CHECK_PATH="${OPENCODE_AUTH_CHECK_PATH:-/api/session}"
 T3_PORT_EXPLICIT="${T3_PORT:-}"
 T3_PORT="${T3_PORT:-3773}"
 T3_HEALTH_PATH="${T3_HEALTH_PATH:-/.well-known/t3/environment}"
-T3_AUTH_CHECK_PATH="${T3_AUTH_CHECK_PATH:-/api/projects}"
+T3_AUTH_CHECK_PATH="${T3_AUTH_CHECK_PATH:-/api/orchestration/shell}"
 CURL_CONNECT_TIMEOUT=5
 CURL_API_MAX_TIME=10
 
@@ -100,8 +100,11 @@ fi
 section "OpenCode Socket & HTTP Check"
 if [[ -n "${TS_IP}" ]]; then
   printf 'Target:  http://%s:%s\n' "${TS_IP}" "${OPENCODE_PORT}"
-  printf 'Socket:\n'
-  ss -tlnp 2>/dev/null | grep -F "${TS_IP}:${OPENCODE_PORT}" || printf 'No matching listener found for %s:%s\n' "${TS_IP}" "${OPENCODE_PORT}"
+  printf 'Socket (%s:%s):\n' "${TS_IP}" "${OPENCODE_PORT}"
+  if ss -tlnp 2>/dev/null | grep -Eq "(0\.0\.0\.0|\*|\[::\]|::):${OPENCODE_PORT}([[:space:]]|$)"; then
+    printf 'WARNING: OpenCode is bound to a wildcard interface on port %s!\n' "${OPENCODE_PORT}"
+  fi
+  ss -tlnp 2>/dev/null | grep -E "(^|[[:space:]])${TS_IP//./\\.}:${OPENCODE_PORT}([[:space:]]|$)" || printf 'No matching listener found for %s:%s\n' "${TS_IP}" "${OPENCODE_PORT}"
 
   HTTP_CODE="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
     -o /dev/null -w '%{http_code}' "http://${TS_IP}:${OPENCODE_PORT}" 2>/dev/null || true)"
@@ -119,8 +122,21 @@ else
 fi
 
 section "T3 Code"
-if [[ -z "${T3_PORT_EXPLICIT}" && -f "${HOME}/.config/systemd/user/t3code.service.d/port.conf" ]]; then
-  T3_DROPIN_PORT="$(sed -n 's/^Environment=T3CODE_PORT=//p' "${HOME}/.config/systemd/user/t3code.service.d/port.conf" 2>/dev/null | tr -dc '0-9' || true)"
+T3_DROPIN_DIR="${HOME}/.config/systemd/user/t3code.service.d"
+T3_BIND_HOST="${TS_IP}"
+if [[ -f "${T3_DROPIN_DIR}/override.conf" ]]; then
+  T3_DROPIN_HOST="$(sed -n 's/^Environment=T3CODE_HOST=//p' "${T3_DROPIN_DIR}/override.conf" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -n "${T3_DROPIN_HOST}" ]]; then
+    T3_BIND_HOST="${T3_DROPIN_HOST}"
+  fi
+  if [[ -z "${T3_PORT_EXPLICIT}" ]]; then
+    T3_DROPIN_PORT="$(sed -n 's/^Environment=T3CODE_PORT=//p' "${T3_DROPIN_DIR}/override.conf" 2>/dev/null | tr -dc '0-9' || true)"
+    if [[ -n "${T3_DROPIN_PORT}" ]] && is_valid_port "${T3_DROPIN_PORT}"; then
+      T3_PORT="${T3_DROPIN_PORT}"
+    fi
+  fi
+elif [[ -z "${T3_PORT_EXPLICIT}" && -f "${T3_DROPIN_DIR}/port.conf" ]]; then
+  T3_DROPIN_PORT="$(sed -n 's/^Environment=T3CODE_PORT=//p' "${T3_DROPIN_DIR}/port.conf" 2>/dev/null | tr -dc '0-9' || true)"
   if [[ -n "${T3_DROPIN_PORT}" ]] && is_valid_port "${T3_DROPIN_PORT}"; then
     T3_PORT="${T3_DROPIN_PORT}"
   fi
@@ -130,9 +146,16 @@ if command -v t3 >/dev/null 2>&1; then
   printf 'Version: %s\n' "$(t3 --version 2>/dev/null || echo 'error reading version')"
 
   if command -v systemctl >/dev/null 2>&1; then
-    printf 't3code.service: %s\n' "$(systemctl --user is-active t3code.service 2>/dev/null || true)"
+    printf 't3code.service:         %s\n' "$(systemctl --user is-active t3code.service 2>/dev/null || true)"
+    printf 't3code.service enabled: %s\n' "$(systemctl --user is-enabled t3code.service 2>/dev/null || true)"
   else
-    printf 't3code.service: systemctl unavailable\n'
+    printf 't3code.service:         systemctl unavailable\n'
+  fi
+
+  if command -v loginctl >/dev/null 2>&1; then
+    printf 'User linger (%s): %s\n' "$(id -un)" "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || echo unknown)"
+  else
+    printf 'User linger:            loginctl unavailable\n'
   fi
 
   T3_STATUS_JSON="$(t3 status --json 2>/dev/null || true)"
@@ -156,22 +179,25 @@ else
   printf 't3: not installed\n'
 fi
 
-printf '\nSocket (:%s):\n' "${T3_PORT}"
-ss -tlnp 2>/dev/null | grep -E ":${T3_PORT}([[:space:]]|$)" || printf 'No matching listener found for :%s\n' "${T3_PORT}"
+if [[ -n "${T3_BIND_HOST}" ]]; then
+  printf '\nSocket (%s:%s):\n' "${T3_BIND_HOST}" "${T3_PORT}"
+  if ss -tlnp 2>/dev/null | grep -Eq "(0\.0\.0\.0|\*|\[::\]|::):${T3_PORT}([[:space:]]|$)"; then
+    printf 'WARNING: T3 Code is bound to a wildcard interface on port %s!\n' "${T3_PORT}"
+  fi
+  ss -tlnp 2>/dev/null | grep -E "(^|[[:space:]])${T3_BIND_HOST//./\\.}:${T3_PORT}([[:space:]]|$)" || printf 'No matching listener found for %s:%s\n' "${T3_BIND_HOST}" "${T3_PORT}"
 
-if [[ -n "${TS_IP}" ]]; then
-  printf 'Target:  http://%s:%s\n' "${TS_IP}" "${T3_PORT}"
+  printf 'Target:  http://%s:%s\n' "${T3_BIND_HOST}" "${T3_PORT}"
   T3_HEALTH_CODE="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
-    -o /dev/null -w '%{http_code}' "http://${TS_IP}:${T3_PORT}${T3_HEALTH_PATH}" 2>/dev/null || true)"
+    -o /dev/null -w '%{http_code}' "http://${T3_BIND_HOST}:${T3_PORT}${T3_HEALTH_PATH}" 2>/dev/null || true)"
   printf 'Health (%s): %s\n' "${T3_HEALTH_PATH}" "${T3_HEALTH_CODE:-000}"
 
   T3_AUTH_CODE="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
-    -o /dev/null -w '%{http_code}' "http://${TS_IP}:${T3_PORT}${T3_AUTH_CHECK_PATH}" 2>/dev/null || true)"
+    -o /dev/null -w '%{http_code}' "http://${T3_BIND_HOST}:${T3_PORT}${T3_AUTH_CHECK_PATH}" 2>/dev/null || true)"
   if [[ "${T3_AUTH_CODE}" == "401" || "${T3_AUTH_CODE}" == "403" ]]; then
     printf 'Auth (%s): %s (unauthenticated rejected)\n' "${T3_AUTH_CHECK_PATH}" "${T3_AUTH_CODE}"
   else
     printf 'Auth (%s): %s (WARNING: expected 401 or 403)\n' "${T3_AUTH_CHECK_PATH}" "${T3_AUTH_CODE:-000}"
   fi
 else
-  printf 'Skipping T3 Code HTTP check: Tailscale IPv4 not available.\n'
+  printf 'Skipping T3 Code socket/HTTP check: bind host not available.\n'
 fi

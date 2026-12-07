@@ -17,7 +17,10 @@ jobs:
         run: test -x bootstrap.sh && test -x status.sh && test -x pair.sh
 
       - name: Bash syntax check
-        run: bash -n bootstrap.sh status.sh pair.sh
+        run: |
+          for script in bootstrap.sh status.sh pair.sh; do
+            bash -n "${script}"
+          done
 
       - name: ShellCheck
         run: shellcheck bootstrap.sh status.sh pair.sh

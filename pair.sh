@@ -73,9 +73,11 @@ pair_t3() {
   detect_tailscale_ip
 
   local port="${T3_PORT:-}"
-  local dropin_file="${HOME}/.config/systemd/user/t3code.service.d/port.conf"
-  if [[ -z "${port}" && -f "${dropin_file}" ]]; then
-    port="$(sed -n 's/^Environment=T3CODE_PORT=//p' "${dropin_file}" 2>/dev/null | tr -dc '0-9' || true)"
+  local dropin_dir="${HOME}/.config/systemd/user/t3code.service.d"
+  if [[ -z "${port}" && -f "${dropin_dir}/override.conf" ]]; then
+    port="$(sed -n 's/^Environment=T3CODE_PORT=//p' "${dropin_dir}/override.conf" 2>/dev/null | tr -dc '0-9' || true)"
+  elif [[ -z "${port}" && -f "${dropin_dir}/port.conf" ]]; then
+    port="$(sed -n 's/^Environment=T3CODE_PORT=//p' "${dropin_dir}/port.conf" 2>/dev/null | tr -dc '0-9' || true)"
   fi
   port="${port:-${DEFAULT_T3_PORT}}"
   validate_port "${port}"

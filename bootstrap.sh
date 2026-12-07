@@ -20,7 +20,7 @@ T3_CONNECT="${T3_CONNECT:-false}"
 T3_BROWSER_SETUP="${T3_BROWSER_SETUP:-false}"
 T3_FORCE_RESTART="${T3_FORCE_RESTART:-false}"
 T3_HEALTH_PATH="${T3_HEALTH_PATH:-/.well-known/t3/environment}"
-T3_AUTH_CHECK_PATH="${T3_AUTH_CHECK_PATH:-/api/projects}"
+T3_AUTH_CHECK_PATH="${T3_AUTH_CHECK_PATH:-/api/orchestration/shell}"
 
 TAILSCALE_SSH="${TAILSCALE_SSH:-true}"
 TAILSCALE_HOSTNAME="${TAILSCALE_HOSTNAME:-}"
@@ -68,6 +68,64 @@ ensure_local_bin_path() {
     printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "${rc_file}"
     log "Added ~/.local/bin to PATH in ${rc_file}."
   done
+}
+
+verify_bound_socket() {
+  local service_name="$1"
+  local expected_host="$2"
+  local port="$3"
+
+  local listeners
+  listeners="$(ss -tlnp 2>/dev/null || true)"
+
+  if printf '%s\n' "${listeners}" | grep -Eq "(0\.0\.0\.0|\*|\[::\]|::):${port}([[:space:]]|$)"; then
+    printf '%s\n' "${listeners}" | grep -E ":${port}([[:space:]]|$)" >&2 || true
+    die "${service_name} is bound to a wildcard/non-private interface on port ${port}; expected ${expected_host}:${port} only."
+  fi
+
+  local matching
+  matching="$(printf '%s\n' "${listeners}" | grep -E "(^|[[:space:]])${expected_host//./\\.}:${port}([[:space:]]|$)" || true)"
+  if [[ -z "${matching}" ]]; then
+    die "${service_name} is not listening on expected address ${expected_host}:${port}."
+  fi
+
+  log "Verified ${service_name} listening exclusively on ${expected_host}:${port}:"
+  printf '%s\n' "${matching}"
+}
+
+extract_t3_version() {
+  local raw
+  raw="$(t3 --version 2>/dev/null | head -n 1 || true)"
+  raw="$(printf '%s' "${raw}" | sed -E 's/^[[:space:]]*t3(code)?[[:space:]]+//I; s/^v//; s/[[:space:]].*$//')"
+  printf '%s' "${raw}"
+}
+
+ensure_systemd_linger() {
+  if ! command -v loginctl >/dev/null 2>&1; then
+    warn "loginctl not available; cannot enable systemd user lingering for reboot persistence."
+    return
+  fi
+
+  local user_name
+  user_name="$(id -un)"
+  local linger_state=""
+  linger_state="$(loginctl show-user "${user_name}" -p Linger --value 2>/dev/null || true)"
+
+  if [[ "${linger_state}" == "yes" ]]; then
+    log "Systemd user lingering already enabled for ${user_name} (service survives reboot)."
+    return
+  fi
+
+  if ${SUDO} loginctl enable-linger "${user_name}" 2>/dev/null; then
+    linger_state="$(loginctl show-user "${user_name}" -p Linger --value 2>/dev/null || true)"
+    if [[ "${linger_state}" == "yes" ]]; then
+      log "Enabled systemd user lingering for ${user_name} (t3code.service survives reboot without interactive login)."
+    else
+      warn "Ran loginctl enable-linger for ${user_name}, but Linger reports '${linger_state:-unknown}'."
+    fi
+  else
+    warn "Could not enable systemd user lingering via loginctl (systemd-logind may not be active in this environment)."
+  fi
 }
 
 # 1. Detect OS and architecture
@@ -296,12 +354,7 @@ start_and_verify_opencode() {
     sleep 1
   done
 
-  log "Verifying listening socket on ${TS_IP}:${OPENCODE_PORT}..."
-  if ss -tlnp 2>/dev/null | grep -F "${TS_IP}:${OPENCODE_PORT}" >/dev/null 2>&1; then
-    ss -tlnp 2>/dev/null | grep -F "${TS_IP}:${OPENCODE_PORT}"
-  else
-    warn "Socket ${TS_IP}:${OPENCODE_PORT} not found in 'ss -tlnp' output."
-  fi
+  verify_bound_socket "OpenCode" "${TS_IP}" "${OPENCODE_PORT}"
 
   if [[ "${http_code}" == "200" ]]; then
     log "HTTP health check passed: http://${TS_IP}:${OPENCODE_PORT} returned ${http_code}."
@@ -321,32 +374,41 @@ start_and_verify_opencode() {
   fi
 }
 
-# 8. Install pinned T3 Code CLI
+# 8. Install pinned T3 Code CLI and verify exact version match
 install_t3() {
   local installed_version=""
 
   if command -v t3 >/dev/null 2>&1; then
-    installed_version="$(t3 --version 2>/dev/null || true)"
-    if [[ -n "${installed_version}" && "${installed_version}" == *"${T3CODE_VERSION}"* ]]; then
-      log "T3 Code CLI already at pinned version: ${installed_version}"
+    installed_version="$(extract_t3_version)"
+    if [[ "${installed_version}" == "${T3CODE_VERSION}" ]]; then
+      log "T3 Code CLI already at exact pinned version: ${installed_version}"
       return
     fi
+    log "Installed T3 Code CLI version '${installed_version:-unknown}' differs from pinned '${T3CODE_VERSION}'; installing..."
+  else
+    log "Installing T3 Code CLI v${T3CODE_VERSION}..."
   fi
 
-  log "Installing T3 Code CLI v${T3CODE_VERSION}..."
   curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_DOWNLOAD_MAX_TIME}" \
     https://t3.codes/install.sh | T3CODE_VERSION="${T3CODE_VERSION}" sh
 
-  if ! command -v t3 >/dev/null 2>&1 || ! t3 --version >/dev/null 2>&1; then
-    die "Failed to install a working T3 Code CLI (v${T3CODE_VERSION})."
+  if ! command -v t3 >/dev/null 2>&1; then
+    die "Failed to install T3 Code CLI (v${T3CODE_VERSION}): 't3' binary not found."
+  fi
+
+  installed_version="$(extract_t3_version)"
+  if [[ "${installed_version}" != "${T3CODE_VERSION}" ]]; then
+    die "Installed T3 Code CLI version '${installed_version:-unknown}' does not exactly match requested pinned version '${T3CODE_VERSION}'."
   fi
 
   T3_CHANGED="true"
-  log "Installed T3 Code CLI: $(t3 --version)"
+  log "Installed T3 Code CLI exact version: ${installed_version}"
 }
 
-# 9. Configure T3 Code service idempotently, optional browser setup, and verify socket/health/auth
+# 9. Configure T3 Code service idempotently with private-only bind, linger, optional browser setup, and verify socket/health/auth
 setup_and_verify_t3() {
+  ensure_systemd_linger
+
   local status_json=""
   status_json="$(t3 status --json 2>/dev/null || true)"
 
@@ -359,45 +421,52 @@ setup_and_verify_t3() {
     connect_enabled="$(printf '%s' "${status_json}" | jq -r 'if .connect.enabled == null then "false" else (.connect.enabled | tostring) end' 2>/dev/null || printf 'false')"
   fi
 
-  local dropin_dir="${HOME}/.config/systemd/user/t3code.service.d"
-  local dropin_file="${dropin_dir}/port.conf"
-  if [[ "${T3_PORT}" != "3773" ]]; then
-    local desired_dropin
-    desired_dropin="$(printf '[Service]\nEnvironment=T3CODE_PORT=%s\n' "${T3_PORT}")"
-    local current_dropin=""
-    if [[ -f "${dropin_file}" ]]; then
-      current_dropin="$(cat "${dropin_file}")"
-    fi
-    if [[ "${current_dropin}" != "${desired_dropin}" ]]; then
-      mkdir -p "${dropin_dir}"
-      printf '%s\n' "${desired_dropin}" > "${dropin_file}"
-      if command -v systemctl >/dev/null 2>&1; then
-        systemctl --user daemon-reload
-      fi
-      T3_CHANGED="true"
-      log "Configured T3 Code port override (${T3_PORT}) in ${dropin_file}."
-    else
-      log "T3 Code port override already set to ${T3_PORT}."
-    fi
-  elif [[ -f "${dropin_file}" ]]; then
-    rm -f "${dropin_file}"
-    if command -v systemctl >/dev/null 2>&1; then
-      systemctl --user daemon-reload
-    fi
-    T3_CHANGED="true"
-    log "Removed T3 Code port override ${dropin_file} (restoring default port 3773)."
-  fi
-
+  # Never bind 0.0.0.0 (--lan): bind strictly to the Tailscale IPv4 when T3_CONNECT=false,
+  # or to 127.0.0.1 when T3_CONNECT=true (so T3 Connect's local tunnel reaches loopback without exposing public NICs).
+  local t3_bind_host="${TS_IP}"
   local desired_connect="false"
   local connect_flag="--no-connect"
   if [[ "${T3_CONNECT}" == "true" ]]; then
+    t3_bind_host="127.0.0.1"
     desired_connect="true"
     connect_flag="--connect"
   fi
 
-  if [[ "${svc_installed}" != "true" || "${lan_enabled}" != "true" || "${connect_enabled}" != "${desired_connect}" ]]; then
-    log "Configuring T3 Code service: t3 up --lan ${connect_flag} --yes"
-    t3 up --lan "${connect_flag}" --yes
+  local dropin_dir="${HOME}/.config/systemd/user/t3code.service.d"
+  local dropin_file="${dropin_dir}/override.conf"
+  local legacy_port_dropin="${dropin_dir}/port.conf"
+  local desired_dropin
+  desired_dropin="$(printf '[Service]\nEnvironment=T3CODE_HOST=%s\nEnvironment=T3CODE_PORT=%s\n' "${t3_bind_host}" "${T3_PORT}")"
+
+  local current_dropin=""
+  if [[ -f "${dropin_file}" ]]; then
+    current_dropin="$(cat "${dropin_file}")"
+  fi
+
+  local dropin_updated="false"
+  if [[ -f "${legacy_port_dropin}" ]]; then
+    rm -f "${legacy_port_dropin}"
+    dropin_updated="true"
+  fi
+  if [[ "${current_dropin}" != "${desired_dropin}" ]]; then
+    mkdir -p "${dropin_dir}"
+    printf '%s\n' "${desired_dropin}" > "${dropin_file}"
+    dropin_updated="true"
+  fi
+
+  if [[ "${dropin_updated}" == "true" ]]; then
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user daemon-reload
+    fi
+    T3_CHANGED="true"
+    log "Configured private-only T3 Code bind (${t3_bind_host}:${T3_PORT}) in ${dropin_file}."
+  else
+    log "T3 Code bind override already set to ${t3_bind_host}:${T3_PORT}."
+  fi
+
+  if [[ "${svc_installed}" != "true" || "${lan_enabled}" != "false" || "${connect_enabled}" != "${desired_connect}" ]]; then
+    log "Configuring T3 Code service: t3 up --no-lan ${connect_flag} --yes"
+    t3 up --no-lan "${connect_flag}" --yes
     if [[ "${svc_installed}" == "true" && ( "${T3_CHANGED}" == "true" || "${T3_FORCE_RESTART}" == "true" ) ]]; then
       log "Restarting T3 Code service to apply changes..."
       t3 service restart
@@ -415,13 +484,19 @@ setup_and_verify_t3() {
     log "T3 Code service already running with matching config; preserving active sessions."
   fi
 
+  if command -v systemctl >/dev/null 2>&1; then
+    if ! systemctl --user is-enabled --quiet t3code.service 2>/dev/null; then
+      systemctl --user enable t3code.service 2>/dev/null || warn "Could not enable t3code.service for automatic startup on boot."
+    fi
+  fi
+
   if [[ "${T3_BROWSER_SETUP}" == "true" ]]; then
     log "Running T3 Code browser setup (Chromium sandbox + fonts/libs)..."
     t3 browser setup
   fi
 
   # Wait briefly for T3 Code listener to come up
-  local health_url="http://${TS_IP}:${T3_PORT}${T3_HEALTH_PATH}"
+  local health_url="http://${t3_bind_host}:${T3_PORT}${T3_HEALTH_PATH}"
   local http_code="000"
   for _ in $(seq 1 15); do
     http_code="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
@@ -432,12 +507,7 @@ setup_and_verify_t3() {
     sleep 1
   done
 
-  log "Verifying T3 Code listening socket on :${T3_PORT}..."
-  if ss -tlnp 2>/dev/null | grep -E ":${T3_PORT}([[:space:]]|$)" >/dev/null 2>&1; then
-    ss -tlnp 2>/dev/null | grep -E ":${T3_PORT}([[:space:]]|$)"
-  else
-    warn "Socket :${T3_PORT} not found in 'ss -tlnp' output."
-  fi
+  verify_bound_socket "T3 Code" "${t3_bind_host}" "${T3_PORT}"
 
   if [[ "${http_code}" == "200" ]]; then
     log "T3 Code health check passed: ${health_url} returned ${http_code}."
@@ -446,7 +516,7 @@ setup_and_verify_t3() {
   fi
 
   # Verify protected API endpoint rejects unauthenticated requests
-  local auth_url="http://${TS_IP}:${T3_PORT}${T3_AUTH_CHECK_PATH}"
+  local auth_url="http://${t3_bind_host}:${T3_PORT}${T3_AUTH_CHECK_PATH}"
   local auth_code
   auth_code="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
     -o /dev/null -w '%{http_code}' "${auth_url}" 2>/dev/null || true)"
