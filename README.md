@@ -69,7 +69,8 @@ cd cloud-dev-bootstrap
 - `INSTALL_CLAUDE` — Install and verify the Claude Code CLI (`@anthropic-ai/claude-code`) globally via npm (default: `true`; `claude auth login` remains interactive)
 
 #### GitLab CLI
-- `INSTALL_GLAB` — Install the GitLab CLI (`glab`) via Ubuntu 24.04 `apt-get install -y glab` (default: `true`; `glab auth login` remains interactive)
+- `INSTALL_GLAB` — Install and verify the GitLab CLI (`glab`) from the official GitLab `.deb` release and configure `git` credential helper for `https://gitlab.com` (default: `true`; `glab auth login` remains interactive)
+- `GLAB_VERSION` — GitLab CLI (`glab`) version to install (default: `1.135.0`)
 
 If Tailscale is not yet authenticated, `bootstrap.sh` runs `sudo tailscale up --ssh` and prints an authentication URL to complete in your browser. Re-running `./bootstrap.sh` is idempotent: it preserves existing Tailscale auth, OpenCode password, and active OpenCode / T3 Code sessions unless config/version changes or `*_FORCE_RESTART=true` is set.
 
@@ -157,7 +158,7 @@ t3 browser setup
   ```bash
   glab auth login
   ```
-  Sign in interactively using a GitLab Personal Access Token with `api` and `write_repository` scopes (never store or automate GitLab tokens).
+  Sign in interactively by choosing **HTTPS** and a GitLab Personal Access Token with `api` and `write_repository` scopes (never store or automate GitLab tokens).
 
 Local credentials and runtime state are stored outside this git repository:
 

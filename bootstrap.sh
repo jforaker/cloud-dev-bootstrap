@@ -26,6 +26,7 @@ INSTALL_MUSE="${INSTALL_MUSE:-true}"
 INSTALL_CODEX="${INSTALL_CODEX:-true}"
 INSTALL_CLAUDE="${INSTALL_CLAUDE:-true}"
 INSTALL_GLAB="${INSTALL_GLAB:-true}"
+GLAB_VERSION="${GLAB_VERSION:-1.135.0}"
 
 TAILSCALE_SSH="${TAILSCALE_SSH:-true}"
 TAILSCALE_HOSTNAME="${TAILSCALE_HOSTNAME:-}"
@@ -161,11 +162,6 @@ install_dev_tools() {
     iproute2
     gnupg
   )
-  if [[ "${INSTALL_GLAB}" == "true" ]]; then
-    required_pkgs+=(glab)
-  else
-    log "Skipping GitLab CLI (glab) install (INSTALL_GLAB=${INSTALL_GLAB})."
-  fi
   local missing_pkgs=()
   local pkg
 
@@ -621,6 +617,56 @@ install_claude() {
   log "Installed Claude Code CLI: $(claude --version | head -n 1)"
 }
 
+# 14. Install GitLab CLI (glab) from official .deb release idempotently (interactive 'glab auth login' is left to the user)
+install_glab() {
+  local current_version=""
+  if command -v glab >/dev/null 2>&1; then
+    current_version="$(glab --version 2>/dev/null | head -n 1 || true)"
+  fi
+
+  if [[ -n "${current_version}" && "${current_version}" == *"${GLAB_VERSION}"* ]]; then
+    log "GitLab CLI already installed: ${current_version}"
+  else
+    local arch deb_arch
+    arch="$(uname -m)"
+    case "${arch}" in
+      x86_64)
+        deb_arch="amd64"
+        ;;
+      aarch64|arm64)
+        deb_arch="arm64"
+        ;;
+      *)
+        die "Unsupported architecture for glab: ${arch}"
+        ;;
+    esac
+
+    local deb_url="https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_${deb_arch}.deb"
+    local tmp_deb
+    tmp_deb="$(mktemp --suffix=.deb)"
+
+    log "Installing GitLab CLI (glab v${GLAB_VERSION}, ${deb_arch})..."
+    curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_DOWNLOAD_MAX_TIME}" \
+      -o "${tmp_deb}" "${deb_url}"
+    ${SUDO} dpkg -i "${tmp_deb}"
+    rm -f "${tmp_deb}"
+
+    if ! command -v glab >/dev/null 2>&1 || ! glab --version >/dev/null 2>&1; then
+      die "Failed to install a working GitLab CLI binary ('glab')."
+    fi
+
+    log "Installed GitLab CLI: $(glab --version | head -n 1)"
+  fi
+
+  local expected_helper="!glab auth git-credential"
+  local current_helper=""
+  current_helper="$(git config --global --get credential.https://gitlab.com.helper 2>/dev/null || true)"
+  if [[ "${current_helper}" != "${expected_helper}" ]]; then
+    git config --global credential.https://gitlab.com.helper "${expected_helper}"
+    log "Configured git credential helper for https://gitlab.com."
+  fi
+}
+
 main() {
   OPENCODE_CHANGED="false"
   T3_CHANGED="false"
@@ -673,6 +719,13 @@ main() {
     log "Run 'claude auth login' interactively on the host to authenticate Claude Code."
   else
     log "Skipping Claude Code CLI setup (INSTALL_CLAUDE=${INSTALL_CLAUDE})."
+  fi
+
+  if [[ "${INSTALL_GLAB}" == "true" ]]; then
+    install_glab
+    log "Run 'glab auth login' interactively on the host to authenticate GitLab CLI."
+  else
+    log "Skipping GitLab CLI (glab) setup (INSTALL_GLAB=${INSTALL_GLAB})."
   fi
 
   log "Bootstrap complete."
