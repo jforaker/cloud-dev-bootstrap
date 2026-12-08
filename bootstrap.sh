@@ -25,6 +25,7 @@ T3_AUTH_CHECK_PATH="${T3_AUTH_CHECK_PATH:-/api/orchestration/shell}"
 INSTALL_MUSE="${INSTALL_MUSE:-true}"
 INSTALL_CODEX="${INSTALL_CODEX:-true}"
 INSTALL_CLAUDE="${INSTALL_CLAUDE:-true}"
+INSTALL_GLAB="${INSTALL_GLAB:-true}"
 
 TAILSCALE_SSH="${TAILSCALE_SSH:-true}"
 TAILSCALE_HOSTNAME="${TAILSCALE_HOSTNAME:-}"
@@ -160,6 +161,11 @@ install_dev_tools() {
     iproute2
     gnupg
   )
+  if [[ "${INSTALL_GLAB}" == "true" ]]; then
+    required_pkgs+=(glab)
+  else
+    log "Skipping GitLab CLI (glab) install (INSTALL_GLAB=${INSTALL_GLAB})."
+  fi
   local missing_pkgs=()
   local pkg
 
