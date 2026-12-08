@@ -225,3 +225,11 @@ if command -v claude >/dev/null 2>&1; then
 else
   printf 'claude: not installed\n'
 fi
+
+section "GitLab CLI (glab)"
+if command -v glab >/dev/null 2>&1; then
+  printf 'Binary:  %s\n' "$(command -v glab)"
+  printf 'Version: %s\n' "$(glab --version 2>/dev/null | head -n 1 || echo 'error reading version')"
+else
+  printf 'glab: not installed\n'
+fi

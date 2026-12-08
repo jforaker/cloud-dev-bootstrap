@@ -12,6 +12,7 @@ tailscaled.state
 .muse/
 .codex/
 .claude/
+.config/glab-cli/
 server-runtime.json
 
 # Databases & logs
