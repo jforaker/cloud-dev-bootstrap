@@ -233,3 +233,58 @@ if command -v glab >/dev/null 2>&1; then
 else
   printf 'glab: not installed\n'
 fi
+
+section "Rex"
+if command -v rex >/dev/null 2>&1; then
+  printf 'Binary:  %s\n' "$(command -v rex)"
+  printf 'Version: %s\n' "$(rex version 2>/dev/null | head -n 1 || echo 'error reading version')"
+
+  XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  export XDG_RUNTIME_DIR
+
+  if command -v systemctl >/dev/null 2>&1; then
+    printf 'rex.service (user): %s\n' "$(systemctl --user is-active rex.service 2>/dev/null || true)"
+    printf 'rex.socket (user):  %s\n' "$(systemctl --user is-active rex.socket 2>/dev/null || true)"
+  fi
+
+  # Explicitly allowlist non-sensitive Rex server status fields only (no tokens, auth URLs, or secrets).
+  REX_STATUS_JSON=""
+  if REX_STATUS_JSON="$(rex server status --json 2>/dev/null)"; then
+    REX_RUNNING="running"
+    REX_PID="unknown"
+    REX_SERVER_VER="unknown"
+    REX_SESSIONS="unknown"
+    REX_EXIT_EMPTY="unknown"
+    REX_TS_STATE="unknown"
+    if [[ -n "${REX_STATUS_JSON}" ]] && command -v jq >/dev/null 2>&1; then
+      REX_PID="$(printf '%s' "${REX_STATUS_JSON}" | jq -r 'if .pid == null then "unknown" else (.pid | tostring) end' 2>/dev/null || echo "unknown")"
+      REX_SERVER_VER="$(printf '%s' "${REX_STATUS_JSON}" | jq -r 'if .rex_version == null then "unknown" else (.rex_version | tostring) end' 2>/dev/null || echo "unknown")"
+      REX_SESSIONS="$(printf '%s' "${REX_STATUS_JSON}" | jq -r 'if .session_count == null then "unknown" else (.session_count | tostring) end' 2>/dev/null || echo "unknown")"
+      REX_EXIT_EMPTY="$(printf '%s' "${REX_STATUS_JSON}" | jq -r 'if .exit_empty == null then "unknown" else (.exit_empty | tostring) end' 2>/dev/null || echo "unknown")"
+      REX_TS_STATE="$(printf '%s' "${REX_STATUS_JSON}" | jq -r 'if .tailscale.state == null then "unknown" else (.tailscale.state | tostring) end' 2>/dev/null || echo "unknown")"
+    fi
+    printf '\nServer status (allowlisted):\n'
+    printf '  state:           %s\n' "${REX_RUNNING}"
+    printf '  pid:             %s\n' "${REX_PID}"
+    printf '  server_version:  %s\n' "${REX_SERVER_VER}"
+    printf '  sessions:        %s\n' "${REX_SESSIONS}"
+    printf '  exit_empty:      %s\n' "${REX_EXIT_EMPTY}"
+    printf '  tailscale.state: %s\n' "${REX_TS_STATE}"
+  elif REX_STATUS_TEXT="$(rex server status 2>/dev/null)"; then
+    REX_PID="$(printf '%s\n' "${REX_STATUS_TEXT}" | sed -n 's/^pid:[[:space:]]*//p' | head -n 1 | tr -dc '0-9')"
+    REX_SERVER_VER="$(printf '%s\n' "${REX_STATUS_TEXT}" | sed -n 's/^version:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]')"
+    REX_SESSIONS="$(printf '%s\n' "${REX_STATUS_TEXT}" | sed -n 's/^sessions:[[:space:]]*//p' | head -n 1 | tr -dc '0-9')"
+    REX_EXIT_EMPTY="$(printf '%s\n' "${REX_STATUS_TEXT}" | sed -n 's/^exit-empty:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]')"
+    printf '\nServer status (allowlisted):\n'
+    printf '  state:          running\n'
+    printf '  pid:            %s\n' "${REX_PID:-unknown}"
+    printf '  server_version: %s\n' "${REX_SERVER_VER:-unknown}"
+    printf '  sessions:       %s\n' "${REX_SESSIONS:-unknown}"
+    printf '  exit_empty:     %s\n' "${REX_EXIT_EMPTY:-unknown}"
+  else
+    printf '\nServer status (allowlisted):\n'
+    printf '  state: not running\n'
+  fi
+else
+  printf 'rex: not installed\n'
+fi

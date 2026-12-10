@@ -5,10 +5,13 @@
 *.token
 *.secret
 
-# Tailscale, OpenCode, T3 Code & provider CLI runtime state
+# Tailscale, OpenCode, T3 Code, Rex & provider CLI runtime state
 tailscaled.state
 .opencode/
 .t3/
+.rex/
+.config/rex/
+.local/state/rex/
 .muse/
 .codex/
 .claude/

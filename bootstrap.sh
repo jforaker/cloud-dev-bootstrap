@@ -27,6 +27,9 @@ INSTALL_CODEX="${INSTALL_CODEX:-true}"
 INSTALL_CLAUDE="${INSTALL_CLAUDE:-true}"
 INSTALL_GLAB="${INSTALL_GLAB:-true}"
 GLAB_VERSION="${GLAB_VERSION:-1.135.0}"
+INSTALL_REX="${INSTALL_REX:-true}"
+
+DEV_DIR="${DEV_DIR:-${HOME}/dev}"
 
 TAILSCALE_SSH="${TAILSCALE_SSH:-true}"
 TAILSCALE_HOSTNAME="${TAILSCALE_HOSTNAME:-}"
@@ -125,7 +128,7 @@ ensure_systemd_linger() {
   if ${SUDO} loginctl enable-linger "${user_name}" 2>/dev/null; then
     linger_state="$(loginctl show-user "${user_name}" -p Linger --value 2>/dev/null || true)"
     if [[ "${linger_state}" == "yes" ]]; then
-      log "Enabled systemd user lingering for ${user_name} (t3code.service survives reboot without interactive login)."
+      log "Enabled systemd user lingering for ${user_name} (user services survive reboot without interactive login)."
     else
       warn "Ran loginctl enable-linger for ${user_name}, but Linger reports '${linger_state:-unknown}'."
     fi
@@ -158,6 +161,7 @@ install_dev_tools() {
     git
     jq
     tmux
+    fzf
     openssl
     iproute2
     gnupg
@@ -667,6 +671,63 @@ install_glab() {
   fi
 }
 
+# 15. Install and configure Rex Linux server idempotently
+install_and_setup_rex() {
+  if command -v rex >/dev/null 2>&1 && rex version >/dev/null 2>&1; then
+    log "Rex already installed: $(rex version | head -n 1)"
+  else
+    log "Installing Rex via official Linux install script..."
+    curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_DOWNLOAD_MAX_TIME}" \
+      https://pkgs.superlogical.com/rex/install.sh | sh
+
+    if ! command -v rex >/dev/null 2>&1 || ! rex version >/dev/null 2>&1; then
+      die "Failed to install a working Rex binary ('rex')."
+    fi
+    log "Installed Rex: $(rex version | head -n 1)"
+  fi
+
+  XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  export XDG_RUNTIME_DIR
+  ensure_systemd_linger
+
+  if command -v systemctl >/dev/null 2>&1; then
+    for _ in $(seq 1 15); do
+      if systemctl --user show-environment >/dev/null 2>&1; then
+        break
+      fi
+      sleep 1
+    done
+  fi
+
+  if rex server status >/dev/null 2>&1; then
+    log "Rex server is already running; skipping 'rex server install' to preserve existing Rex sessions."
+  else
+    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] && systemctl --user show-environment >/dev/null 2>&1; then
+      log "Installing and starting personal Rex systemd user server..."
+      rex server install
+    else
+      warn "systemd user manager unavailable; starting personal Rex server directly with 'rex server start'..."
+      rex server start
+    fi
+  fi
+
+  local rex_ver=""
+  rex_ver="$(rex version | head -n 1)"
+  log "Verified Rex version: ${rex_ver}"
+
+  local rex_status_json=""
+  if ! rex_status_json="$(rex server status --json 2>/dev/null)"; then
+    rex server status >/dev/null 2>&1 || die "Rex server status check failed."
+    log "Verified Rex server is running."
+  else
+    local rex_pid=""
+    local rex_sessions=""
+    rex_pid="$(printf '%s' "${rex_status_json}" | jq -r '.pid // "unknown"' 2>/dev/null || printf 'unknown')"
+    rex_sessions="$(printf '%s' "${rex_status_json}" | jq -r 'if .session_count == null then "unknown" else (.session_count | tostring) end' 2>/dev/null || printf 'unknown')"
+    log "Verified Rex server status: running (pid: ${rex_pid}, sessions: ${rex_sessions})."
+  fi
+}
+
 main() {
   OPENCODE_CHANGED="false"
   T3_CHANGED="false"
@@ -679,6 +740,8 @@ main() {
 
   detect_platform
   ensure_local_bin_path
+  mkdir -p "${DEV_DIR}"
+  log "Ensured development directory exists: ${DEV_DIR}"
   install_dev_tools
   install_node
   setup_tailscale
@@ -698,6 +761,13 @@ main() {
     log "Run './pair.sh t3' to generate a one-time T3 Code pairing URL over Tailscale."
   else
     log "Skipping T3 Code setup (INSTALL_T3=${INSTALL_T3})."
+  fi
+
+  if [[ "${INSTALL_REX}" == "true" ]]; then
+    install_and_setup_rex
+    log "Connect Rex over Tailscale SSH via: ssh://$(id -un)@${TS_IP}"
+  else
+    log "Skipping Rex setup (INSTALL_REX=${INSTALL_REX})."
   fi
 
   if [[ "${INSTALL_MUSE}" == "true" ]]; then

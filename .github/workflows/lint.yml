@@ -14,13 +14,13 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Check executable permissions
-        run: test -x bootstrap.sh && test -x status.sh && test -x pair.sh
+        run: test -x bootstrap.sh && test -x status.sh && test -x pair.sh && test -x clone.sh
 
       - name: Bash syntax check
         run: |
-          for script in bootstrap.sh status.sh pair.sh; do
+          for script in bootstrap.sh status.sh pair.sh clone.sh; do
             bash -n "${script}"
           done
 
       - name: ShellCheck
-        run: shellcheck bootstrap.sh status.sh pair.sh
+        run: shellcheck bootstrap.sh status.sh pair.sh clone.sh
