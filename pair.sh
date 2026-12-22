@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Generate a local one-time pairing URL over Tailscale (never --remote).
-# Usage: ./pair.sh [opencode|t3]
+# Usage: ./pair.sh [t3|opencode]
 
 export PATH="${HOME}/.local/bin:${PATH}"
 
@@ -15,9 +15,9 @@ die() {
 }
 
 usage() {
-  printf 'Usage: %s [opencode|t3]\n' "$0"
-  printf '  opencode  Generate a local one-time OpenCode pairing URL (default)\n'
-  printf '  t3        Generate a Tailscale-rewritten T3 Code pairing URL, app link, and token\n'
+  printf 'Usage: %s [t3|opencode]\n' "$0"
+  printf '  t3        Generate a Tailscale-rewritten T3 Code pairing URL, app link, and token (default)\n'
+  printf '  opencode  Generate a local one-time OpenCode pairing URL\n'
 }
 
 validate_port() {
@@ -105,19 +105,19 @@ pair_t3() {
   printf 'Token:       %s\n' "${token}"
 }
 
-TARGET="${1:-opencode}"
+TARGET="${1:-t3}"
 case "${TARGET}" in
-  opencode)
-    pair_opencode
-    ;;
   t3)
     pair_t3
+    ;;
+  opencode)
+    pair_opencode
     ;;
   -h|--help)
     usage
     ;;
   *)
     usage >&2
-    die "Unknown target '${TARGET}': expected 'opencode' or 't3'."
+    die "Unknown target '${TARGET}': expected 't3' or 'opencode'."
     ;;
 esac

@@ -1,23 +1,23 @@
 # cloud-dev-bootstrap
 
-Reusable, idempotent bootstrap for a private Ubuntu 24.04 LTS cloud development environment powered by **Tailscale**, **OpenCode (`v2.4.5`)**, **T3 Code (`v0.1.14`)**, and **Rex**. Works on both **Google Antigravity VMs** and standard **Ubuntu 24.04 VPSes** (such as Hetzner Cloud).
+Reusable, idempotent bootstrap for a private Ubuntu 24.04 LTS cloud development environment powered by **Tailscale**, **T3 Code (`v0.1.14`)**, **Rex**, and optional **OpenCode (`v2.4.5`)**. Works on both **Google Antigravity VMs** and standard **Ubuntu 24.04 VPSes** (such as Hetzner Cloud).
 
 ## Security Model
 
 - **No public ports**:
-  - **OpenCode** binds exclusively to the machine's dynamic Tailscale IPv4 address (`tailscale ip -4`), never `0.0.0.0`.
   - **T3 Code** never uses `t3 up --lan` (which binds `0.0.0.0` on all interfaces, including public VPS NICs). Instead, `bootstrap.sh` runs `t3 up --no-lan --no-connect --yes` and configures `~/.config/systemd/user/t3code.service.d/override.conf` with `T3CODE_HOST=<tailscale-ip>` (or `T3CODE_HOST=127.0.0.1` when `T3_CONNECT=true`, since T3 Connect's local tunnel forwards to loopback). Both `bootstrap.sh` and `status.sh` verify the exact bound address in `ss -tlnp` and reject wildcard (`0.0.0.0` / `[::]`) listeners.
+  - **OpenCode** (optional, `INSTALL_OPENCODE=true`) binds exclusively to the machine's dynamic Tailscale IPv4 address (`tailscale ip -4`), never `0.0.0.0`.
   - **Rex** runs as a personal server listening only on local Unix domain sockets (`/run/user/<uid>/rex`), reached remotely over Tailscale SSH (`ssh://<user>@<tailscale-ip>`) with zero public TCP listeners.
 - **No `--remote` tunnels or Tailscale Funnel**:
-  - OpenCode pairing always uses `opencode pair --url "http://${TS_IP}:${PORT}"` (never `--remote`).
-  - T3 Code pairing rewrites links to your Tailscale IPv4 (`./pair.sh t3`) or uses private Tailscale HTTPS (`t3 pair --tailscale`). **Never** enable Tailscale Funnel, which would expose T3 Code to the public internet.
+  - T3 Code pairing rewrites links to your Tailscale IPv4 (`./pair.sh`) or uses private Tailscale HTTPS (`t3 pair --tailscale`). **Never** enable Tailscale Funnel, which would expose T3 Code to the public internet.
+  - OpenCode pairing (when enabled) always uses `opencode pair --url "http://${TS_IP}:${PORT}"` (never `--remote`).
 - **No committed secrets or state**: `.gitignore` excludes `.env*`, keys, tokens, `tailscaled.state`, `.opencode/`, `.t3/`, `.rex/`, `.config/rex/`, `.local/state/rex/`, `server-runtime.json`, databases, and logs.
-  - OpenCode `2.4.5` generates a service password on first install, which `bootstrap.sh` preserves unless `OPENCODE_ROTATE_PASSWORD=true` is set; if unset, `bootstrap.sh` generates a random 24-character alphanumeric password without ever printing it.
   - T3 Code uses one-time pairing links/tokens (no static password); pairing tokens are never logged by `bootstrap.sh` or `status.sh`.
-- **Explicit allowlist in status output**: `status.sh` prints only explicitly allowlisted non-sensitive fields (`hostname`, `port`, and password state for OpenCode; `service.installed`, `service.installedVersion`, `connect.enabled`, and `lan.enabled` for T3 Code; `state`, `pid`, `server_version`, `sessions`, `exit_empty`, and `tailscale.state` for Rex). It never prints tokens, passwords, or secrets.
+  - OpenCode `2.4.5` (when enabled) generates a service password on first install, which `bootstrap.sh` preserves unless `OPENCODE_ROTATE_PASSWORD=true` is set; if unset, `bootstrap.sh` generates a random 24-character alphanumeric password without ever printing it.
+- **Explicit allowlist in status output**: `status.sh` prints only explicitly allowlisted non-sensitive fields (`service.installed`, `service.installedVersion`, `connect.enabled`, and `lan.enabled` for T3 Code; `hostname`, `port`, and password state for OpenCode when installed; `state`, `pid`, `server_version`, `sessions`, `exit_empty`, and `tailscale.state` for Rex). It never prints tokens, passwords, or secrets.
 - **Auth enforcement verification**: Both `bootstrap.sh` and `status.sh` verify unauthenticated health endpoints and confirm that unauthenticated requests to genuine protected API endpoints are rejected with HTTP `401` or `403`:
-  - OpenCode: `GET /` -> `200`, `GET /api/session` -> `401`/`403`
   - T3 Code: `GET /.well-known/t3/environment` -> `200`, `GET /api/orchestration/shell` -> `401`/`403` (returns `200` with a valid bearer token from `t3 auth session issue`)
+  - OpenCode (when enabled): `GET /` -> `200`, `GET /api/session` -> `401`/`403`
 - **Chromium sandboxing preserved**: On Ubuntu 24.04 LTS, T3 Code's built-in browser setup uses the official `t3 browser setup` (AppArmor profile + required fonts/libs) rather than disabling Chromium sandboxing (`T3CODE_SERVER_BROWSER_SANDBOX=0`). Never run T3 Code as root.
 - **No lifecycle bypasses**: Respects the host VM's normal lifecycle and controls.
 
@@ -26,9 +26,9 @@ Reusable, idempotent bootstrap for a private Ubuntu 24.04 LTS cloud development 
 | File | Purpose |
 | --- | --- |
 | [`.gitignore`](.gitignore) | Excludes secrets (`.env*`, `*.key`, `*.pem`, `*.token`, `*.secret`), runtime state (`tailscaled.state`, `.opencode/`, `.t3/`, `.rex/`, `.config/rex/`, `.local/state/rex/`, `.muse/`, `.codex/`, `.claude/`, `.config/glab-cli/`, `server-runtime.json`), databases (`*.db`, `*.sqlite*`), and `*.log`. |
-| [`bootstrap.sh`](bootstrap.sh) | Idempotent setup script: validates `OPENCODE_PORT` and `T3_PORT` (and rejects identical ports when both are enabled), ensures `~/.local/bin` is on `PATH` (persisted in `~/.profile` and `~/.bashrc`) and creates `DEV_DIR` (`~/dev`), installs missing base dev tools (`curl`, `git`, `jq`, `tmux`, `fzf`, `openssl`, `iproute2`, `gnupg`, plus optional `glab` gated by `INSTALL_GLAB`) and Node.js 22 LTS, installs/starts Tailscale (`--ssh` enabled by default, optional `--hostname`), installs and configures pinned `@opencode/cli@2.4.5` (gated by `INSTALL_OPENCODE`), exact-pinned T3 Code `v0.1.14` (gated by `INSTALL_T3`, enabling systemd user lingering via `loginctl enable-linger`, writing `~/.config/systemd/user/t3code.service.d/override.conf` for private-only `T3CODE_HOST` + `T3CODE_PORT`, and optional `t3 browser setup`), and Rex Linux server (gated by `INSTALL_REX`, installing via `https://pkgs.superlogical.com/rex/install.sh` and running `rex server install` when not already running), installs optional provider CLIs (`muse`, `@openai/codex`, `@anthropic-ai/claude-code`, gated by `INSTALL_MUSE`, `INSTALL_CODEX`, `INSTALL_CLAUDE`), avoids unnecessary restarts of healthy services, enforces exact bind-address socket checks (rejecting `0.0.0.0`/`[::]`), verifies HTTP health + unauthenticated `401`/`403` rejection, and prints a local OpenCode pairing URL. |
-| [`status.sh`](status.sh) | Read-only diagnostics: OS/arch, uptime, CPU/RAM/disk, `tailscaled` state, Tailscale IPv4/IPv6 + `tailscale status`, OpenCode version/service/allowlisted config/exact-bind socket/HTTP/auth check, T3 Code version/`t3code.service` active & enabled state/user linger state/allowlisted `t3 status --json` fields/exact-bind socket/`/.well-known/t3/environment`/`/api/orchestration/shell` auth check, `muse`/`codex`/`claude`/`glab` CLI binary/version checks, and Rex version + allowlisted `rex server status` summary (`state`, `pid`, `server_version`, `sessions`, `exit_empty`, `tailscale.state`). Never prints secrets or tokens. |
-| [`pair.sh`](pair.sh) | Accepts optional target `opencode` (default) or `t3`. For `opencode`, generates a local one-time pairing URL over Tailscale (`--url`, never `--remote`). For `t3`, runs `t3 pair --ttl "${T3_PAIR_TTL:-15m}"`, parses `Token:`, and prints the Tailscale-rewritten Browser URL (`http://<ts-ip>:<port>/pair#token=<token>`), `t3code://pair?pairingUrl=...` app link, and token. |
+| [`bootstrap.sh`](bootstrap.sh) | Idempotent setup script: validates `T3_PORT` and `OPENCODE_PORT` (and rejects identical ports when both are enabled), ensures `~/.local/bin` is on `PATH` (persisted in `~/.profile` and `~/.bashrc`) and creates `DEV_DIR` (`~/dev`), installs missing base dev tools (`curl`, `git`, `jq`, `tmux`, `fzf`, `openssl`, `iproute2`, `gnupg`, plus optional `glab` gated by `INSTALL_GLAB`) and Node.js 22 LTS, installs/starts Tailscale (`--ssh` enabled by default, optional `--hostname`), installs and configures exact-pinned T3 Code `v0.1.14` by default (gated by `INSTALL_T3`, enabling systemd user lingering via `loginctl enable-linger`, writing `~/.config/systemd/user/t3code.service.d/override.conf` for private-only `T3CODE_HOST` + `T3CODE_PORT`, and optional `t3 browser setup`), optionally installs and configures pinned `@opencode/cli@2.4.5` (opt-in via `INSTALL_OPENCODE=true`), installs Rex Linux server (gated by `INSTALL_REX`, installing via `https://pkgs.superlogical.com/rex/install.sh` and running `rex server install` when not already running), installs optional provider CLIs (`muse`, `@openai/codex`, `@anthropic-ai/claude-code`, gated by `INSTALL_MUSE`, `INSTALL_CODEX`, `INSTALL_CLAUDE`), avoids unnecessary restarts of healthy services, enforces exact bind-address socket checks (rejecting `0.0.0.0`/`[::]`), and verifies HTTP health + unauthenticated `401`/`403` rejection. |
+| [`status.sh`](status.sh) | Read-only diagnostics: OS/arch, uptime, CPU/RAM/disk, `tailscaled` state, Tailscale IPv4/IPv6 + `tailscale status`, T3 Code version/`t3code.service` active & enabled state/user linger state/allowlisted `t3 status --json` fields/exact-bind socket/`/.well-known/t3/environment`/`/api/orchestration/shell` auth check, OpenCode version/service/allowlisted config/exact-bind socket/HTTP/auth check (when installed), `muse`/`codex`/`claude`/`glab` CLI binary/version checks, and Rex version + allowlisted `rex server status` summary (`state`, `pid`, `server_version`, `sessions`, `exit_empty`, `tailscale.state`). Never prints secrets or tokens. |
+| [`pair.sh`](pair.sh) | Accepts optional target `t3` (default) or `opencode`. For `t3`, runs `t3 pair --ttl "${T3_PAIR_TTL:-15m}"`, parses `Token:`, and prints the Tailscale-rewritten Browser URL (`http://<ts-ip>:<port>/pair#token=<token>`), `t3code://pair?pairingUrl=...` app link, and token. For `opencode`, generates a local one-time pairing URL over Tailscale (`--url`, never `--remote`). |
 | [`clone.sh`](clone.sh) | Interactive multi-select repository cloner into `DEV_DIR` (default `~/dev`): detects authenticated `gh` (GitHub) and/or `glab` (GitLab) CLIs, fetches available repos live prefixed with `[github]` / `[gitlab]`, presents an `fzf --multi` picker (or numbered fallback when `fzf` is missing), and clones selected repos into `${DEV_DIR}/<repo-name>` while skipping existing directories. |
 | [`.github/workflows/lint.yml`](.github/workflows/lint.yml) | Verifies executable permissions (`test -x`), runs `bash -n` individually on each script, and runs `shellcheck` on `bootstrap.sh`, `status.sh`, `pair.sh`, and `clone.sh` on every push and pull request to `main`. |
 
@@ -46,15 +46,7 @@ cd cloud-dev-bootstrap
 - `TAILSCALE_SSH` — Pass `--ssh` to `tailscale up` (default: `true`)
 - `TAILSCALE_HOSTNAME` — Optional Tailscale device hostname passed via `--hostname` (default: unset, uses machine hostname)
 
-#### OpenCode
-- `INSTALL_OPENCODE` — Install, configure, and verify OpenCode (default: `true`)
-- `OPENCODE_VERSION` — `@opencode/cli` version to install (default: `2.4.5`)
-- `OPENCODE_PORT` — OpenCode listen port, `1–65535` (default: `49374`)
-- `OPENCODE_AUTH_CHECK_PATH` — Protected API path checked for `401`/`403` without credentials (default: `/api/session`)
-- `OPENCODE_ROTATE_PASSWORD` — Set to `true` to rotate an already-configured OpenCode service password (default: `false`)
-- `OPENCODE_FORCE_RESTART` — Set to `true` to restart OpenCode even when config is unchanged (default: `false`)
-
-#### T3 Code
+#### T3 Code (default)
 - `INSTALL_T3` — Install, configure, and verify T3 Code (default: `true`)
 - `T3CODE_VERSION` — Exact T3 Code CLI version to install and verify via `https://t3.codes/install.sh` (default: `0.1.14`)
 - `T3_PORT` — T3 Code listen port, `1–65535` (default: `3773`; written alongside private `T3CODE_HOST` in `~/.config/systemd/user/t3code.service.d/override.conf`)
@@ -63,7 +55,15 @@ cd cloud-dev-bootstrap
 - `T3_FORCE_RESTART` — Set to `true` to restart `t3code.service` even when version/config is unchanged (default: `false`)
 - `T3_HEALTH_PATH` — Unauthenticated health endpoint checked for HTTP `200` (default: `/.well-known/t3/environment`)
 - `T3_AUTH_CHECK_PATH` — Protected API path checked for `401`/`403` without credentials (default: `/api/orchestration/shell`)
-- `T3_PAIR_TTL` — Pairing token TTL passed to `t3 pair --ttl` by `./pair.sh t3` (default: `15m`)
+- `T3_PAIR_TTL` — Pairing token TTL passed to `t3 pair --ttl` by `./pair.sh` / `./pair.sh t3` (default: `15m`)
+
+#### OpenCode (optional)
+- `INSTALL_OPENCODE` — Install, configure, and verify OpenCode (default: `false`; opt in with `INSTALL_OPENCODE=true ./bootstrap.sh`)
+- `OPENCODE_VERSION` — `@opencode/cli` version to install (default: `2.4.5`)
+- `OPENCODE_PORT` — OpenCode listen port, `1–65535` (default: `49374`)
+- `OPENCODE_AUTH_CHECK_PATH` — Protected API path checked for `401`/`403` without credentials (default: `/api/session`)
+- `OPENCODE_ROTATE_PASSWORD` — Set to `true` to rotate an already-configured OpenCode service password (default: `false`)
+- `OPENCODE_FORCE_RESTART` — Set to `true` to restart OpenCode even when config is unchanged (default: `false`)
 
 #### Rex & Workspace
 - `INSTALL_REX` — Install and verify the Rex Linux server via `https://pkgs.superlogical.com/rex/install.sh`, enable user lingering, and run `rex server install` if not already running (default: `true`; preserves active Rex sessions on re-runs)
@@ -78,7 +78,7 @@ cd cloud-dev-bootstrap
 - `INSTALL_GLAB` — Install and verify the GitLab CLI (`glab`) from the official GitLab `.deb` release and configure `git` credential helper for `https://gitlab.com` (default: `true`; `glab auth login` remains interactive)
 - `GLAB_VERSION` — GitLab CLI (`glab`) version to install (default: `1.135.0`)
 
-If Tailscale is not yet authenticated, `bootstrap.sh` runs `sudo tailscale up --ssh` and prints an authentication URL to complete in your browser. Re-running `./bootstrap.sh` is idempotent: it preserves existing Tailscale auth, OpenCode password, and active OpenCode / T3 Code / Rex sessions unless config/version changes or `*_FORCE_RESTART=true` is set.
+If Tailscale is not yet authenticated, `bootstrap.sh` runs `sudo tailscale up --ssh` and prints an authentication URL to complete in your browser. Re-running `./bootstrap.sh` is idempotent: it preserves existing Tailscale auth, OpenCode password (when enabled), and active T3 Code / OpenCode / Rex sessions unless config/version changes or `*_FORCE_RESTART=true` is set.
 
 Check health at any time:
 
@@ -89,21 +89,21 @@ Check health at any time:
 ## Connecting from iPhone / Mac
 
 1. **Join your tailnet**: Install and sign in to the Tailscale app on your iPhone or Mac using the same tailnet.
-2. **Pair with OpenCode**:
+2. **Pair with T3 Code (Tailscale direct HTTP, default)**:
    ```bash
-   ./pair.sh           # equivalent to: ./pair.sh opencode
-   ```
-   Open the one-time `http://<tailscale-ip>:49374/...` pairing link on your iPhone or Mac while connected to Tailscale.
-3. **Pair with T3 Code (Tailscale direct HTTP)**:
-   ```bash
-   ./pair.sh t3
+   ./pair.sh           # equivalent to: ./pair.sh t3
    # Or with a custom TTL:
-   T3_PAIR_TTL=30m ./pair.sh t3
+   T3_PAIR_TTL=30m ./pair.sh
    ```
    This prints:
    - **Browser URL**: `http://<tailscale-ip>:<port>/pair#token=<token>` — open directly in a browser on any tailnet device.
    - **App Link**: `t3code://pair?pairingUrl=...` — opens directly in the T3 Code desktop or mobile app.
    - **Token**: raw one-time pairing token for manual entry.
+3. **Optional: Pair with OpenCode** (if installed with `INSTALL_OPENCODE=true ./bootstrap.sh`):
+   ```bash
+   ./pair.sh opencode
+   ```
+   Open the one-time `http://<tailscale-ip>:49374/...` pairing link on your iPhone or Mac while connected to Tailscale.
 4. **Optional: Tailscale HTTPS for T3 Code (private to your tailnet, never Funnel)**:
    If you want HTTPS (for example, to pair from the hosted `app.t3.codes` web client or browsers requiring secure contexts) while staying strictly inside your tailnet, enable MagicDNS and HTTPS certificates in your Tailscale admin console and run:
    ```bash
@@ -168,13 +168,8 @@ t3 browser setup
 
 ## Connecting Model Providers & Credential Storage
 
-`bootstrap.sh` automatically installs the **OpenCode**, **Codex** (`@openai/codex`), **Claude Code** (`@anthropic-ai/claude-code`), and **Muse** (`muse`) CLIs by default (unless disabled via `INSTALL_*=false`). Authenticate coding-agent and model providers interactively on the host after bootstrapping (or via **Settings → Providers** inside T3 Code)—credentials are never stored or automated by `bootstrap.sh`:
+`bootstrap.sh` automatically installs the **Codex** (`@openai/codex`), **Claude Code** (`@anthropic-ai/claude-code`), and **Muse** (`muse`) CLIs by default (unless disabled via `INSTALL_*=false`), and optionally **OpenCode** when `INSTALL_OPENCODE=true`. Authenticate coding-agent and model providers interactively on the host after bootstrapping (or via **Settings → Providers** inside T3 Code)—credentials are never stored or automated by `bootstrap.sh`:
 
-- **OpenCode**:
-  ```bash
-  opencode auth login
-  ```
-  Follow the interactive prompts to connect OpenAI / ChatGPT, Anthropic, Gemini, or other supported providers.
 - **Codex** (OpenAI):
   ```bash
   codex login --device-auth
@@ -190,6 +185,11 @@ t3 browser setup
   muse login
   ```
   Uses interactive headless device-code authentication (never store or automate Meta credentials/API keys). In T3 Code (**Settings → Providers**), if Muse Code is not auto-detected, set the **Binary path** to `~/.local/bin/muse`.
+- **OpenCode** (optional, when `INSTALL_OPENCODE=true`):
+  ```bash
+  opencode auth login
+  ```
+  Follow the interactive prompts to connect OpenAI / ChatGPT, Anthropic, Gemini, or other supported providers.
 - **GitLab CLI (`glab`)**:
   ```bash
   glab auth login
@@ -198,14 +198,14 @@ t3 browser setup
 
 Local credentials and runtime state are stored outside this git repository:
 
-- **OpenCode**:
+- **T3 Code**:
+  - User data, SQLite DB, service env, runtime metadata: `~/.t3/` (`userdata/`, `service.env`, `server-runtime.json`)
+  - Bind/port override drop-in: `~/.config/systemd/user/t3code.service.d/override.conf`
+  - Repo-local `.t3/` and `server-runtime.json` are ignored by `.gitignore`
+- **OpenCode** (when enabled):
   - Provider auth / runtime data: `${XDG_DATA_HOME:-~/.local/share}/opencode/auth.json` and `~/.local/share/opencode/`
   - Configuration: `${XDG_CONFIG_HOME:-~/.config}/opencode/`
   - Project-local state: `.opencode/` (ignored by `.gitignore`)
-- **T3 Code**:
-  - User data, SQLite DB, service env, runtime metadata: `~/.t3/` (`userdata/`, `service.env`, `server-runtime.json`)
-  - Optional port override drop-in: `~/.config/systemd/user/t3code.service.d/port.conf`
-  - Repo-local `.t3/` and `server-runtime.json` are ignored by `.gitignore`
 - **Other provider & GitLab CLIs**: Stored in their respective home/XDG directories (e.g. `~/.codex/`, `~/.claude/`, `~/.muse/`, `~/.config/glab-cli/`); repo-local `.codex/`, `.claude/`, `.muse/`, and `.config/glab-cli/` are ignored by `.gitignore`.
 
 ## Private Dev Server Previews Over Tailscale
@@ -223,8 +223,8 @@ Then open `http://<tailscale-ip>:<port>` from any device on your tailnet.
 
 ## Recovery After VM Suspension or Deletion
 
-- **After suspension / resume**: Run `./status.sh` to confirm `tailscaled`, OpenCode, and `t3code.service` are active. If a service stopped or the Tailscale IP changed, re-run `./bootstrap.sh` (or `./pair.sh opencode` / `./pair.sh t3` if only a fresh pairing link is needed).
-- **After VM deletion / fresh VM**: Clone this repo on the new machine, run `./bootstrap.sh`, complete `tailscale up`, and re-authenticate your model providers (`opencode auth login`, `codex login`, `claude auth login`, Antigravity, Muse).
+- **After suspension / resume**: Run `./status.sh` to confirm `tailscaled` and `t3code.service` (and OpenCode if enabled) are active. If a service stopped or the Tailscale IP changed, re-run `./bootstrap.sh` (or `./pair.sh` / `./pair.sh opencode` if only a fresh pairing link is needed).
+- **After VM deletion / fresh VM**: Clone this repo on the new machine, run `./bootstrap.sh`, complete `tailscale up`, and re-authenticate your model providers (`codex login --device-auth`, `claude auth login`, Antigravity, Muse, and `opencode auth login` if enabled).
 
 ## Migrating to a Hetzner Ubuntu 24.04 VPS (with `ufw` Locked to `tailscale0`)
 
@@ -235,7 +235,7 @@ For an always-on cloud dev box with persistent disk and predictable uptime:
    ```bash
    sudo loginctl enable-linger "$(id -un)"
    ```
-3. Clone this repo and run `./bootstrap.sh` (optionally with `T3_BROWSER_SETUP=true`) so Tailscale SSH, OpenCode, and T3 Code are active and verified before locking down the firewall.
+3. Clone this repo and run `./bootstrap.sh` (optionally with `T3_BROWSER_SETUP=true`) so Tailscale SSH and T3 Code are active and verified before locking down the firewall.
 4. Verify you can SSH in over Tailscale (`ssh <user>@<tailscale-ip>`).
 5. Lock `ufw` down to `tailscale0` only:
    ```bash

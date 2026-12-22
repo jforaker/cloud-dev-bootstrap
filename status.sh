@@ -98,7 +98,9 @@ else
 fi
 
 section "OpenCode Socket & HTTP Check"
-if [[ -n "${TS_IP}" ]]; then
+if ! command -v opencode >/dev/null 2>&1; then
+  printf 'Skipping OpenCode socket/HTTP check: opencode is not installed.\n'
+elif [[ -n "${TS_IP}" ]]; then
   printf 'Target:  http://%s:%s\n' "${TS_IP}" "${OPENCODE_PORT}"
   printf 'Socket (%s:%s):\n' "${TS_IP}" "${OPENCODE_PORT}"
   if ss -tlnp 2>/dev/null | grep -Eq "(0\.0\.0\.0|\*|\[::\]|::):${OPENCODE_PORT}([[:space:]]|$)"; then
@@ -179,7 +181,9 @@ else
   printf 't3: not installed\n'
 fi
 
-if [[ -n "${T3_BIND_HOST}" ]]; then
+if ! command -v t3 >/dev/null 2>&1; then
+  printf 'Skipping T3 Code socket/HTTP check: t3 is not installed.\n'
+elif [[ -n "${T3_BIND_HOST}" ]]; then
   printf '\nSocket (%s:%s):\n' "${T3_BIND_HOST}" "${T3_PORT}"
   if ss -tlnp 2>/dev/null | grep -Eq "(0\.0\.0\.0|\*|\[::\]|::):${T3_PORT}([[:space:]]|$)"; then
     printf 'WARNING: T3 Code is bound to a wildcard interface on port %s!\n' "${T3_PORT}"

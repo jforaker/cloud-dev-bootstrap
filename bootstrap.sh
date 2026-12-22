@@ -6,7 +6,7 @@ set -euo pipefail
 
 export PATH="${HOME}/.local/bin:${PATH}"
 
-INSTALL_OPENCODE="${INSTALL_OPENCODE:-true}"
+INSTALL_OPENCODE="${INSTALL_OPENCODE:-false}"
 OPENCODE_VERSION="${OPENCODE_VERSION:-2.4.5}"
 OPENCODE_PORT="${OPENCODE_PORT:-49374}"
 OPENCODE_AUTH_CHECK_PATH="${OPENCODE_AUTH_CHECK_PATH:-/api/session}"
@@ -746,6 +746,14 @@ main() {
   install_node
   setup_tailscale
 
+  if [[ "${INSTALL_T3}" == "true" ]]; then
+    install_t3
+    setup_and_verify_t3
+    log "Run './pair.sh' (or './pair.sh t3') to generate a one-time T3 Code pairing URL over Tailscale."
+  else
+    log "Skipping T3 Code setup (INSTALL_T3=${INSTALL_T3})."
+  fi
+
   if [[ "${INSTALL_OPENCODE}" == "true" ]]; then
     install_opencode
     configure_opencode
@@ -753,14 +761,6 @@ main() {
     print_pairing_url
   else
     log "Skipping OpenCode setup (INSTALL_OPENCODE=${INSTALL_OPENCODE})."
-  fi
-
-  if [[ "${INSTALL_T3}" == "true" ]]; then
-    install_t3
-    setup_and_verify_t3
-    log "Run './pair.sh t3' to generate a one-time T3 Code pairing URL over Tailscale."
-  else
-    log "Skipping T3 Code setup (INSTALL_T3=${INSTALL_T3})."
   fi
 
   if [[ "${INSTALL_REX}" == "true" ]]; then
