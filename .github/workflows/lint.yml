@@ -23,4 +23,7 @@ jobs:
           done
 
       - name: ShellCheck
-        run: shellcheck bootstrap.sh status.sh pair.sh clone.sh
+        run: shellcheck -x bootstrap.sh status.sh pair.sh clone.sh tests/bootstrap.sh
+
+      - name: Bootstrap regression tests
+        run: bash tests/bootstrap.sh

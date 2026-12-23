@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 # Reusable, idempotent cloud development environment bootstrap for Ubuntu 24.04 LTS
 # (Google Antigravity VMs and standard Ubuntu 24.04 VPSes such as Hetzner Cloud).
@@ -25,6 +25,7 @@ T3_AUTH_CHECK_PATH="${T3_AUTH_CHECK_PATH:-/api/orchestration/shell}"
 INSTALL_MUSE="${INSTALL_MUSE:-true}"
 INSTALL_CODEX="${INSTALL_CODEX:-true}"
 INSTALL_CLAUDE="${INSTALL_CLAUDE:-true}"
+INSTALL_ANTIGRAVITY="${INSTALL_ANTIGRAVITY:-true}"
 INSTALL_GLAB="${INSTALL_GLAB:-true}"
 GLAB_VERSION="${GLAB_VERSION:-1.135.0}"
 INSTALL_REX="${INSTALL_REX:-true}"
@@ -36,7 +37,10 @@ TAILSCALE_HOSTNAME="${TAILSCALE_HOSTNAME:-}"
 
 CURL_CONNECT_TIMEOUT=5
 CURL_API_MAX_TIME=10
-CURL_DOWNLOAD_MAX_TIME=60
+CURL_DOWNLOAD_MAX_TIME=180
+INSTALL_TIMEOUT=900
+APT_NETWORK_OPTIONS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+NPM_NETWORK_OPTIONS=(--fetch-retries=3 --fetch-retry-maxtimeout=15000 --fetch-timeout=45000)
 
 if [[ "${EUID}" -ne 0 ]]; then
   SUDO="sudo"
@@ -57,10 +61,44 @@ die() {
   exit 1
 }
 
+# Avoid logging the failed command itself, which can contain credentials.
+trap 'printf "[bootstrap] ERROR: %s failed at line %s (exit %s). Check the preceding output and rerun after correcting the issue.\n" "${FUNCNAME[0]:-bootstrap}" "${LINENO}" "$?" >&2' ERR
+
+download() {
+  local url="$1" output="$2"
+  curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_DOWNLOAD_MAX_TIME}" \
+    --retry 3 --retry-connrefused --retry-max-time 240 -o "${output}" "${url}" ||
+    die "Download failed for ${url}. Check DNS and Internet access (use Ethernet if Wi-Fi is unstable), then rerun."
+}
+
+# Fetch completely before running any installer. Vendor installers may make
+# additional requests, so bound their runtime without replaying their side effects.
+run_installer() (
+  local name="$1" url="$2"
+  shift 2
+  local installer
+  installer="$(mktemp)"
+  trap 'rm -f -- "${installer}"' EXIT
+  download "${url}" "${installer}"
+  local status=0
+  # The caller supplies the interpreter and any environment assignments.
+  "$@" "${installer}" || status=$?
+  if (( status != 0 )); then
+    die "${name} installer failed (exit ${status}, 124 indicates a timeout). Check its output and connectivity, then rerun."
+  fi
+)
+
+npm_install() {
+  local package="$1"
+  shift
+  "$@" "${NPM_NETWORK_OPTIONS[@]}" "${package}" ||
+    die "npm install failed for ${package}. Check registry access and the npm output, then rerun."
+}
+
 validate_port() {
   local name="$1"
   local port="$2"
-  if [[ ! "${port}" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+  if [[ ! "${port}" =~ ^[0-9]{1,5}$ ]] || (( 10#${port} < 1 || 10#${port} > 65535 )); then
     die "Invalid ${name} '${port}': must be an integer between 1 and 65535."
   fi
 }
@@ -85,17 +123,15 @@ verify_bound_socket() {
   local port="$3"
 
   local listeners
-  listeners="$(ss -tlnp 2>/dev/null || true)"
-
-  if printf '%s\n' "${listeners}" | grep -Eq "(0\.0\.0\.0|\*|\[::\]|::):${port}([[:space:]]|$)"; then
-    printf '%s\n' "${listeners}" | grep -E ":${port}([[:space:]]|$)" >&2 || true
-    die "${service_name} is bound to a wildcard/non-private interface on port ${port}; expected ${expected_host}:${port} only."
-  fi
+  listeners="$(ss -tlnH)" || die "Could not inspect listening TCP sockets with ss."
 
   local matching
-  matching="$(printf '%s\n' "${listeners}" | grep -E "(^|[[:space:]])${expected_host//./\\.}:${port}([[:space:]]|$)" || true)"
+  matching="$(awk -v port="${port}" '$4 ~ (":" port "$") {print $4}' <<< "${listeners}")"
   if [[ -z "${matching}" ]]; then
-    die "${service_name} is not listening on expected address ${expected_host}:${port}."
+    die "${service_name} is not listening on ${expected_host}:${port}. Check its service logs."
+  fi
+  if awk -v expected="${expected_host}:${port}" '$0 != expected {found=1} END {exit !found}' <<< "${matching}"; then
+    die "${service_name} port ${port} also has a listener outside ${expected_host}. Inspect 'ss -tlnp'."
   fi
 
   log "Verified ${service_name} listening exclusively on ${expected_host}:${port}:"
@@ -104,7 +140,7 @@ verify_bound_socket() {
 
 extract_t3_version() {
   local raw
-  raw="$(t3 --version 2>/dev/null | head -n 1 || true)"
+  raw="$(t3 --version 2>/dev/null | sed -n '1p' || true)"
   raw="$(printf '%s' "${raw}" | sed -E 's/^[[:space:]]*t3(code)?[[:space:]]+//I; s/^v//; s/[[:space:]].*$//')"
   printf '%s' "${raw}"
 }
@@ -170,15 +206,17 @@ install_dev_tools() {
   local pkg
 
   for pkg in "${required_pkgs[@]}"; do
-    if ! dpkg -s "${pkg}" >/dev/null 2>&1; then
+    if [[ "$(dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null || true)" != "install ok installed" ]]; then
       missing_pkgs+=("${pkg}")
     fi
   done
 
   if [[ ${#missing_pkgs[@]} -gt 0 ]]; then
     log "Installing missing packages: ${missing_pkgs[*]}"
-    ${SUDO} apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive ${SUDO} apt-get install -y -qq "${missing_pkgs[@]}"
+    ${SUDO} apt-get "${APT_NETWORK_OPTIONS[@]}" -o APT::Update::Error-Mode=any update -qq ||
+      die "apt-get update failed. Check network access and apt sources, then rerun."
+    ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get "${APT_NETWORK_OPTIONS[@]}" install -y -qq "${missing_pkgs[@]}" ||
+      die "apt-get install failed for ${missing_pkgs[*]}. Check connectivity and apt output. If dpkg reports an interruption, run sudo dpkg --configure -a before retrying."
   else
     log "All required base packages are already installed."
   fi
@@ -192,9 +230,9 @@ install_node() {
   fi
 
   log "Installing Node.js 22 LTS via NodeSource..."
-  curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_DOWNLOAD_MAX_TIME}" \
-    https://deb.nodesource.com/setup_22.x | ${SUDO} -E bash -
-  DEBIAN_FRONTEND=noninteractive ${SUDO} apt-get install -y -qq nodejs
+  run_installer NodeSource https://deb.nodesource.com/setup_22.x ${SUDO} timeout "${INSTALL_TIMEOUT}" bash
+  ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get "${APT_NETWORK_OPTIONS[@]}" install -y -qq nodejs ||
+    die "apt-get install failed for nodejs. Check NodeSource and apt output, then rerun."
   log "Installed Node.js $(node --version) (npm $(npm --version))"
 }
 
@@ -202,10 +240,9 @@ install_node() {
 setup_tailscale() {
   if ! command -v tailscale >/dev/null 2>&1; then
     log "Installing Tailscale..."
-    curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_DOWNLOAD_MAX_TIME}" \
-      https://tailscale.com/install.sh | sh
+    run_installer Tailscale https://tailscale.com/install.sh ${SUDO} timeout "${INSTALL_TIMEOUT}" sh
   else
-    log "Tailscale already installed: $(tailscale version | head -n 1)"
+    log "Tailscale already installed: $(tailscale version | sed -n '1p')"
   fi
 
   if command -v systemctl >/dev/null 2>&1; then
@@ -214,8 +251,21 @@ setup_tailscale() {
     warn "systemctl not available; ensure tailscaled is running."
   fi
 
-  local ts_state=""
-  ts_state="$(tailscale status --json 2>/dev/null | jq -r '.BackendState // empty' || true)"
+  local ts_state="" ts_status
+  for _ in {1..10}; do
+    # Tailscale can return a nonzero status with valid JSON before sign-in.
+    ts_status="$(tailscale status --json 2>/dev/null || true)"
+    ts_state="$(jq -r '.BackendState // empty' <<< "${ts_status}" 2>/dev/null || true)"
+    case "${ts_state}" in
+      ""|NoState|Starting) sleep 1 ;;
+      *) break ;;
+    esac
+  done
+
+  case "${ts_state}" in
+    Running|NeedsLogin|NeedsMachineAuth|Stopped) ;;
+    *) die "Could not determine Tailscale state (${ts_state:-unknown}). Check 'tailscale status' and 'systemctl status tailscaled' before retrying." ;;
+  esac
 
   if [[ "${ts_state}" != "Running" ]]; then
     log "Tailscale is not yet authenticated (state: ${ts_state:-unknown})."
@@ -227,7 +277,8 @@ setup_tailscale() {
       up_args+=(--hostname="${TAILSCALE_HOSTNAME}")
     fi
     log "Running: ${SUDO:+${SUDO} }tailscale up ${up_args[*]}"
-    ${SUDO} tailscale up "${up_args[@]}"
+    ${SUDO} tailscale up --timeout=5m "${up_args[@]}" ||
+      die "Tailscale connection or sign-in failed. Complete the displayed sign-in and check tailscaled logs, then rerun."
   else
     log "Tailscale is already authenticated and running."
     if [[ -n "${TAILSCALE_HOSTNAME}" ]]; then
@@ -242,10 +293,11 @@ setup_tailscale() {
     fi
   fi
 
-  TS_IP="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
+  TS_IP="$(tailscale ip -4 2>/dev/null | sed -n '1p' || true)"
   if [[ -z "${TS_IP}" ]]; then
     die "Could not detect Tailscale IPv4 address. Verify 'tailscale status' and retry."
   fi
+  [[ "${TS_IP}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Unexpected address from tailscale ip -4."
   log "Detected Tailscale IPv4: ${TS_IP}"
 }
 
@@ -274,13 +326,13 @@ install_opencode() {
 
   if [[ "${npm_major}" =~ ^[0-9]+$ && "${npm_major}" -ge 12 ]]; then
     log "npm v${npm_major} detected; installing ${pkg_spec} with --allow-scripts=@opencode/cli..."
-    "${npm_cmd[@]}" install -g --allow-scripts=@opencode/cli "${pkg_spec}"
+    npm_install "${pkg_spec}" "${npm_cmd[@]}" install -g --allow-scripts=@opencode/cli
   else
     log "Installing ${pkg_spec} globally..."
-    "${npm_cmd[@]}" install -g "${pkg_spec}"
+    npm_install "${pkg_spec}" "${npm_cmd[@]}" install -g
     if ! opencode --version >/dev/null 2>&1; then
       warn "opencode --version failed (possible blocked postinstall); retrying with --allow-scripts=@opencode/cli..."
-      "${npm_cmd[@]}" install -g --allow-scripts=@opencode/cli "${pkg_spec}"
+      npm_install "${pkg_spec}" "${npm_cmd[@]}" install -g --allow-scripts=@opencode/cli
     fi
   fi
 
@@ -356,7 +408,7 @@ start_and_verify_opencode() {
   # Wait briefly for the listener to come up
   local http_code="000"
   for _ in $(seq 1 15); do
-    http_code="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
+    http_code="$(curl --noproxy "*" -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
       -o /dev/null -w '%{http_code}' "http://${TS_IP}:${OPENCODE_PORT}" 2>/dev/null || true)"
     if [[ "${http_code}" == "200" ]]; then
       break
@@ -375,7 +427,7 @@ start_and_verify_opencode() {
   # Verify protected API endpoint rejects unauthenticated requests
   local auth_url="http://${TS_IP}:${OPENCODE_PORT}${OPENCODE_AUTH_CHECK_PATH}"
   local auth_code
-  auth_code="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
+  auth_code="$(curl --noproxy "*" -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
     -o /dev/null -w '%{http_code}' "${auth_url}" 2>/dev/null || true)"
   if [[ "${auth_code}" == "401" || "${auth_code}" == "403" ]]; then
     log "Auth check passed: unauthenticated GET ${auth_url} rejected with HTTP ${auth_code}."
@@ -399,8 +451,8 @@ install_t3() {
     log "Installing T3 Code CLI v${T3CODE_VERSION}..."
   fi
 
-  curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_DOWNLOAD_MAX_TIME}" \
-    https://t3.codes/install.sh | T3CODE_VERSION="${T3CODE_VERSION}" sh
+  run_installer "T3 Code v${T3CODE_VERSION}" https://t3.codes/install.sh \
+    timeout "${INSTALL_TIMEOUT}" env T3CODE_VERSION="${T3CODE_VERSION}" sh
 
   if ! command -v t3 >/dev/null 2>&1; then
     die "Failed to install T3 Code CLI (v${T3CODE_VERSION}): 't3' binary not found."
@@ -417,99 +469,125 @@ install_t3() {
 
 # 9. Configure T3 Code service idempotently with private-only bind, linger, optional browser setup, and verify socket/health/auth
 setup_and_verify_t3() {
-  ensure_systemd_linger
-
-  local status_json=""
-  status_json="$(t3 status --json 2>/dev/null || true)"
-
-  local svc_installed="false"
-  local lan_enabled="false"
-  local connect_enabled="false"
-  if [[ -n "${status_json}" ]]; then
-    svc_installed="$(printf '%s' "${status_json}" | jq -r 'if .service.installed == null then "false" else (.service.installed | tostring) end' 2>/dev/null || printf 'false')"
-    lan_enabled="$(printf '%s' "${status_json}" | jq -r 'if .lan.enabled == null then "false" else (.lan.enabled | tostring) end' 2>/dev/null || printf 'false')"
-    connect_enabled="$(printf '%s' "${status_json}" | jq -r 'if .connect.enabled == null then "false" else (.connect.enabled | tostring) end' 2>/dev/null || printf 'false')"
+  local status_json
+  status_json="$(t3 status --json)" || die "Could not read T3 Code settings. Run 't3 status --json' and check its output."
+  jq -e '(.service.installed | type == "boolean") and (.lan.enabled | type == "boolean")' \
+    <<< "${status_json}" >/dev/null || die "Unexpected T3 Code status JSON. Check compatibility with v${T3CODE_VERSION}."
+  if jq -e '.service.otherBaseDir != null' <<< "${status_json}" >/dev/null; then
+    die "The installed T3 Code service uses another T3 home. Check 't3 status' before continuing."
   fi
 
-  # Never bind 0.0.0.0 (--lan): bind strictly to the Tailscale IPv4 when T3_CONNECT=false,
-  # or to 127.0.0.1 when T3_CONNECT=true (so T3 Connect's local tunnel reaches loopback without exposing public NICs).
-  local t3_bind_host="${TS_IP}"
-  local desired_connect="false"
-  local connect_flag="--no-connect"
+  local t3_bind_host="${TS_IP}" connect_flag="--no-connect"
   if [[ "${T3_CONNECT}" == "true" ]]; then
     t3_bind_host="127.0.0.1"
-    desired_connect="true"
     connect_flag="--connect"
   fi
 
-  local dropin_dir="${HOME}/.config/systemd/user/t3code.service.d"
-  local dropin_file="${dropin_dir}/override.conf"
-  local legacy_port_dropin="${dropin_dir}/port.conf"
-  local desired_dropin
-  desired_dropin="$(printf '[Service]\nEnvironment=T3CODE_HOST=%s\nEnvironment=T3CODE_PORT=%s\n' "${t3_bind_host}" "${T3_PORT}")"
+  local host_override
+  host_override="$(jq -r '.lan.hostOverride // empty' <<< "${status_json}")"
+  if [[ -n "${host_override}" && "${host_override}" != "${t3_bind_host}" ]]; then
+    die "T3 Code's service.env has a conflicting T3CODE_HOST. Review 't3 status' and remove the conflicting setting before retrying."
+  fi
 
-  local current_dropin=""
+  local dropin_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user/t3code.service.d"
+  local dropin_file="${dropin_dir}/override.conf"
+  local current_dropin="" desired_dropin service_path provider binary directory
+  service_path="${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+  for provider in node codex claude muse agy; do
+    if binary="$(type -P "${provider}")"; then
+      directory="${binary%/*}"
+      [[ "${directory}" = /* && "${directory}" != *:* && "${directory}" != *$'\n'* ]] ||
+        die "Cannot add provider directory '${directory}' to the systemd PATH."
+      case ":${service_path}:" in
+        *":${directory}:"*) ;;
+        *) service_path="${service_path}:${directory}" ;;
+      esac
+    fi
+  done
+  # Escape systemd specifiers and quoted Environment= values.
+  service_path="${service_path//%/%%}"
+  service_path="${service_path//\\/\\\\}"
+  service_path="${service_path//\"/\\\"}"
+  desired_dropin="$(printf '[Service]\nEnvironment=T3CODE_HOST=%s\nEnvironment=T3CODE_PORT=%s\nEnvironment="PATH=%s"\n' \
+    "${t3_bind_host}" "${T3_PORT}" "${service_path}")"
+  if [[ "${t3_bind_host}" == "${TS_IP}" ]]; then
+    # The user manager can start before tailscaled assigns the address at boot.
+    desired_dropin+=$'\n'"$(printf '%s\n' \
+      'TimeoutStartSec=75s' \
+      "ExecStartPre=/bin/sh -ec 'for i in \$\$(seq 1 60); do ip -o -4 addr show | grep -Fq \" ${TS_IP}/\" && exit 0; sleep 1; done; echo \"Tailscale address ${TS_IP} unavailable; check tailscaled\" >&2; exit 1'")"
+  fi
+
   if [[ -f "${dropin_file}" ]]; then
     current_dropin="$(cat "${dropin_file}")"
   fi
-
-  local dropin_updated="false"
-  if [[ -f "${legacy_port_dropin}" ]]; then
-    rm -f "${legacy_port_dropin}"
-    dropin_updated="true"
-  fi
   if [[ "${current_dropin}" != "${desired_dropin}" ]]; then
     mkdir -p "${dropin_dir}"
-    printf '%s\n' "${desired_dropin}" > "${dropin_file}"
-    dropin_updated="true"
+    local temp_dropin
+    temp_dropin="$(mktemp "${dropin_dir}/.override.XXXXXX")"
+    printf '%s\n' "${desired_dropin}" > "${temp_dropin}"
+    mv -f -- "${temp_dropin}" "${dropin_file}"
+    log "Configured T3 Code private bind and provider PATH in ${dropin_file}."
+  fi
+  if [[ -f "${dropin_dir}/port.conf" ]]; then
+    rm -- "${dropin_dir}/port.conf"
+  fi
+  # Reload even if a previous run wrote the file but exited before reloading.
+  systemctl --user daemon-reload || die "Could not reload the systemd user manager. Check 'systemctl --user status'."
+
+  local routes_match="false"
+  if jq -e --argjson connect "${T3_CONNECT}" \
+    '.service.installed and .lan.enabled and ((.connect.enabled // false) == $connect) and (.connect.revoked != true or $connect)' \
+    <<< "${status_json}" >/dev/null; then
+    routes_match="true"
   fi
 
-  if [[ "${dropin_updated}" == "true" ]]; then
-    if command -v systemctl >/dev/null 2>&1; then
-      systemctl --user daemon-reload
+  if [[ "${T3_ACTIVE}" == "true" && "${T3_FORCE_RESTART}" != "true" ]]; then
+    if [[ "${routes_match}" != "true" || "${current_dropin}" != "${desired_dropin}" ]]; then
+      warn "Preserving the running T3 service. The systemd override takes effect at next start. Rerun with T3_FORCE_RESTART=true when ready to apply all T3 changes."
+    else
+      log "T3 Code is running with matching persisted settings. Preserving active sessions."
     fi
-    T3_CHANGED="true"
-    log "Configured private-only T3 Code bind (${t3_bind_host}:${T3_PORT}) in ${dropin_file}."
-  else
-    log "T3 Code bind override already set to ${t3_bind_host}:${T3_PORT}."
-  fi
-
-  if [[ "${svc_installed}" != "true" || "${lan_enabled}" != "false" || "${connect_enabled}" != "${desired_connect}" ]]; then
-    log "Configuring T3 Code service: t3 up --no-lan ${connect_flag} --yes"
-    t3 up --no-lan "${connect_flag}" --yes
-    if [[ "${svc_installed}" == "true" && ( "${T3_CHANGED}" == "true" || "${T3_FORCE_RESTART}" == "true" ) ]]; then
-      log "Restarting T3 Code service to apply changes..."
-      t3 service restart
-    elif [[ "${T3_FORCE_RESTART}" == "true" ]]; then
-      log "Restarting T3 Code service (T3_FORCE_RESTART=true)..."
+  elif [[ "${routes_match}" != "true" || "${T3_CHANGED}" == "true" ]] ||
+    ! jq -e --arg version "${T3CODE_VERSION}" '.service.installedVersion == $version' <<< "${status_json}" >/dev/null; then
+    log "Configuring T3 Code service: t3 up --lan ${connect_flag} --yes"
+    t3 up --lan "${connect_flag}" --yes || die "T3 Code background setup failed. Check 't3 status' and 'journalctl --user -u t3code.service'."
+    # t3 up reconciles the unit and may already have restarted it.
+    if [[ "${T3_FORCE_RESTART}" == "true" && "${T3_ACTIVE}" == "true" && "${T3_PID}" == "$(systemctl --user show -p MainPID --value t3code.service)" ]]; then
       t3 service restart
     fi
-  elif [[ "${T3_CHANGED}" == "true" || "${T3_FORCE_RESTART}" == "true" ]]; then
-    log "Restarting T3 Code service to apply changes..."
+  elif [[ "${T3_ACTIVE}" == "true" ]]; then
     t3 service restart
-  elif command -v systemctl >/dev/null 2>&1 && ! systemctl --user is-active --quiet t3code.service 2>/dev/null; then
-    log "Starting stopped T3 Code service..."
-    systemctl --user start t3code.service
-  else
-    log "T3 Code service already running with matching config; preserving active sessions."
+  fi
+  if [[ "${T3_ACTIVE}" != "true" || "${T3_FORCE_RESTART}" == "true" ]]; then
+    status_json="$(t3 status --json)"
+    jq -e --arg version "${T3CODE_VERSION}" --argjson connect "${T3_CONNECT}" \
+      '.service.installed and (.service.installedVersion == $version) and .lan.enabled and ((.connect.enabled // false) == $connect)' \
+      <<< "${status_json}" >/dev/null ||
+      die "T3 Code did not apply v${T3CODE_VERSION} and the requested access settings. Inspect 't3 status' and 't3 service status'."
+  fi
+  if ! systemctl --user is-active --quiet t3code.service; then
+    systemctl --user start t3code.service || die "Could not start T3 Code. Check 'journalctl --user -u t3code.service'."
   fi
 
-  if command -v systemctl >/dev/null 2>&1; then
-    if ! systemctl --user is-enabled --quiet t3code.service 2>/dev/null; then
-      systemctl --user enable t3code.service 2>/dev/null || warn "Could not enable t3code.service for automatic startup on boot."
-    fi
+  if [[ "$(systemctl --user is-enabled t3code.service 2>/dev/null || true)" != "enabled" ]]; then
+    systemctl --user enable t3code.service || die "Could not enable t3code.service for boot. Check 'systemctl --user status t3code.service'."
   fi
+  [[ "$(systemctl --user is-enabled t3code.service)" == "enabled" &&
+    "$(loginctl show-user "$(id -un)" -p Linger --value)" == "yes" ]] ||
+    die "T3 Code boot persistence requires an enabled t3code.service and Linger=yes. Check systemctl --user and loginctl."
+  log "Verified T3 Code boot configuration (enabled service and user lingering)."
 
   if [[ "${T3_BROWSER_SETUP}" == "true" ]]; then
     log "Running T3 Code browser setup (Chromium sandbox + fonts/libs)..."
-    t3 browser setup
+    timeout --foreground "${INSTALL_TIMEOUT}" t3 browser setup ||
+      die "T3 Code browser setup failed or timed out. Check the setup output and rerun 't3 browser setup'."
   fi
 
   # Wait briefly for T3 Code listener to come up
   local health_url="http://${t3_bind_host}:${T3_PORT}${T3_HEALTH_PATH}"
   local http_code="000"
   for _ in $(seq 1 15); do
-    http_code="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
+    http_code="$(curl --noproxy "*" -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
       -o /dev/null -w '%{http_code}' "${health_url}" 2>/dev/null || true)"
     if [[ "${http_code}" == "200" ]]; then
       break
@@ -528,7 +606,7 @@ setup_and_verify_t3() {
   # Verify protected API endpoint rejects unauthenticated requests
   local auth_url="http://${t3_bind_host}:${T3_PORT}${T3_AUTH_CHECK_PATH}"
   local auth_code
-  auth_code="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
+  auth_code="$(curl --noproxy "*" -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
     -o /dev/null -w '%{http_code}' "${auth_url}" 2>/dev/null || true)"
   if [[ "${auth_code}" == "401" || "${auth_code}" == "403" ]]; then
     log "T3 Code auth check passed: unauthenticated GET ${auth_url} rejected with HTTP ${auth_code}."
@@ -546,25 +624,24 @@ print_pairing_url() {
 # 11. Install Muse Code CLI idempotently (interactive 'muse login' is left to the user)
 install_muse() {
   if command -v muse >/dev/null 2>&1 && muse --version >/dev/null 2>&1; then
-    log "Muse Code CLI already installed: $(muse --version | head -n 1)"
+    log "Muse Code CLI already installed: $(muse --version | sed -n '1p')"
     return
   fi
 
   log "Installing Muse Code CLI..."
-  curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_DOWNLOAD_MAX_TIME}" \
-    https://dev.meta.ai/install.sh | bash
+  run_installer Muse https://dev.meta.ai/install.sh timeout "${INSTALL_TIMEOUT}" bash
 
   if ! command -v muse >/dev/null 2>&1 || ! muse --version >/dev/null 2>&1; then
     die "Failed to install a working Muse Code CLI binary ('muse')."
   fi
 
-  log "Installed Muse Code CLI: $(muse --version | head -n 1)"
+  log "Installed Muse Code CLI: $(muse --version | sed -n '1p')"
 }
 
 # 12. Install Codex CLI (@openai/codex) idempotently (interactive 'codex login --device-auth' is left to the user)
 install_codex() {
   if command -v codex >/dev/null 2>&1 && codex --version >/dev/null 2>&1; then
-    log "Codex CLI already installed: $(codex --version | head -n 1)"
+    log "Codex CLI already installed: $(codex --version | sed -n '1p')"
     return
   fi
 
@@ -576,19 +653,19 @@ install_codex() {
   fi
 
   log "Installing @openai/codex globally..."
-  "${npm_cmd[@]}" install -g @openai/codex
+  npm_install @openai/codex "${npm_cmd[@]}" install -g
 
   if ! command -v codex >/dev/null 2>&1 || ! codex --version >/dev/null 2>&1; then
     die "Failed to install a working @openai/codex binary ('codex')."
   fi
 
-  log "Installed Codex CLI: $(codex --version | head -n 1)"
+  log "Installed Codex CLI: $(codex --version | sed -n '1p')"
 }
 
 # 13. Install Claude Code CLI (@anthropic-ai/claude-code) idempotently (interactive 'claude auth login' is left to the user)
 install_claude() {
   if command -v claude >/dev/null 2>&1 && claude --version >/dev/null 2>&1; then
-    log "Claude Code CLI already installed: $(claude --version | head -n 1)"
+    log "Claude Code CLI already installed: $(claude --version | sed -n '1p')"
     return
   fi
 
@@ -604,13 +681,13 @@ install_claude() {
 
   if [[ "${npm_major}" =~ ^[0-9]+$ && "${npm_major}" -ge 12 ]]; then
     log "npm v${npm_major} detected; installing @anthropic-ai/claude-code with --allow-scripts=@anthropic-ai/claude-code..."
-    "${npm_cmd[@]}" install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code
+    npm_install @anthropic-ai/claude-code "${npm_cmd[@]}" install -g --allow-scripts=@anthropic-ai/claude-code
   else
     log "Installing @anthropic-ai/claude-code globally..."
-    "${npm_cmd[@]}" install -g @anthropic-ai/claude-code
+    npm_install @anthropic-ai/claude-code "${npm_cmd[@]}" install -g
     if ! claude --version >/dev/null 2>&1; then
       warn "claude --version failed (possible blocked postinstall); retrying with --allow-scripts=@anthropic-ai/claude-code..."
-      "${npm_cmd[@]}" install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code
+      npm_install @anthropic-ai/claude-code "${npm_cmd[@]}" install -g --allow-scripts=@anthropic-ai/claude-code
     fi
   fi
 
@@ -618,14 +695,40 @@ install_claude() {
     die "Failed to install a working @anthropic-ai/claude-code binary ('claude')."
   fi
 
-  log "Installed Claude Code CLI: $(claude --version | head -n 1)"
+  log "Installed Claude Code CLI: $(claude --version | sed -n '1p')"
+}
+
+# Google ships a rolling standalone installer. T3 v0.1.14 requires agy 1.5.1+.
+install_antigravity() {
+  local version
+  if version="$(agy --version 2>/dev/null)" && [[ -n "${version}" ]]; then
+    log "Antigravity CLI already installed: ${version}"
+  else
+    (
+      local staging
+      staging="$(mktemp -d)"
+      trap 'rm -rf -- "${staging}"' EXIT
+      run_installer "Google Antigravity" https://antigravity.google/cli/install.sh \
+        timeout "${INSTALL_TIMEOUT}" env HOME="${staging}" XDG_CONFIG_HOME="${staging}/.config" \
+          XDG_DATA_HOME="${staging}/.local/share" bash
+      HOME="${staging}" "${staging}/.local/bin/agy" --version ||
+        die "Google's installer did not produce a working agy binary. Check the installer output."
+      mv -f -- "${staging}/.local/bin/agy" "${HOME}/.local/bin/agy"
+    )
+    hash -r
+    version="$(agy --version)"
+    log "Installed Antigravity CLI: ${version}"
+  fi
+  if [[ "${INSTALL_T3}" == "true" && "${T3CODE_VERSION}" == "0.1.14" ]] && ! dpkg --compare-versions "${version#v}" ge 1.5.1; then
+    die "T3 Code v0.1.14 requires Antigravity 1.5.1 or newer. Update the existing CLI with 'agy update'."
+  fi
 }
 
 # 14. Install GitLab CLI (glab) from official .deb release idempotently (interactive 'glab auth login' is left to the user)
 install_glab() {
   local current_version=""
   if command -v glab >/dev/null 2>&1; then
-    current_version="$(glab --version 2>/dev/null | head -n 1 || true)"
+    current_version="$(glab --version 2>/dev/null | sed -n '1p' || true)"
   fi
 
   if [[ -n "${current_version}" && "${current_version}" == *"${GLAB_VERSION}"* ]]; then
@@ -650,16 +753,17 @@ install_glab() {
     tmp_deb="$(mktemp --suffix=.deb)"
 
     log "Installing GitLab CLI (glab v${GLAB_VERSION}, ${deb_arch})..."
-    curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_DOWNLOAD_MAX_TIME}" \
-      -o "${tmp_deb}" "${deb_url}"
-    ${SUDO} dpkg -i "${tmp_deb}"
-    rm -f "${tmp_deb}"
+    (
+      trap 'rm -f -- "${tmp_deb}"' EXIT
+      download "${deb_url}" "${tmp_deb}"
+      ${SUDO} dpkg -i "${tmp_deb}" || die "dpkg could not install glab v${GLAB_VERSION}. Check dpkg output, then rerun."
+    )
 
     if ! command -v glab >/dev/null 2>&1 || ! glab --version >/dev/null 2>&1; then
       die "Failed to install a working GitLab CLI binary ('glab')."
     fi
 
-    log "Installed GitLab CLI: $(glab --version | head -n 1)"
+    log "Installed GitLab CLI: $(glab --version | sed -n '1p')"
   fi
 
   local expected_helper="!glab auth git-credential"
@@ -674,16 +778,15 @@ install_glab() {
 # 15. Install and configure Rex Linux server idempotently
 install_and_setup_rex() {
   if command -v rex >/dev/null 2>&1 && rex version >/dev/null 2>&1; then
-    log "Rex already installed: $(rex version | head -n 1)"
+    log "Rex already installed: $(rex version | sed -n '1p')"
   else
     log "Installing Rex via official Linux install script..."
-    curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_DOWNLOAD_MAX_TIME}" \
-      https://pkgs.superlogical.com/rex/install.sh | sh
+    run_installer Rex https://pkgs.superlogical.com/rex/install.sh timeout "${INSTALL_TIMEOUT}" sh
 
     if ! command -v rex >/dev/null 2>&1 || ! rex version >/dev/null 2>&1; then
       die "Failed to install a working Rex binary ('rex')."
     fi
-    log "Installed Rex: $(rex version | head -n 1)"
+    log "Installed Rex: $(rex version | sed -n '1p')"
   fi
 
   XDG_RUNTIME_DIR="/run/user/$(id -u)"
@@ -712,7 +815,7 @@ install_and_setup_rex() {
   fi
 
   local rex_ver=""
-  rex_ver="$(rex version | head -n 1)"
+  rex_ver="$(rex version | sed -n '1p')"
   log "Verified Rex version: ${rex_ver}"
 
   local rex_status_json=""
@@ -734,6 +837,9 @@ main() {
 
   validate_port "OPENCODE_PORT" "${OPENCODE_PORT}"
   validate_port "T3_PORT" "${T3_PORT}"
+  OPENCODE_PORT="$((10#${OPENCODE_PORT}))"
+  T3_PORT="$((10#${T3_PORT}))"
+  [[ "${T3_CONNECT}" == "true" || "${T3_CONNECT}" == "false" ]] || die "T3_CONNECT must be true or false."
   if [[ "${INSTALL_OPENCODE}" == "true" && "${INSTALL_T3}" == "true" && "${OPENCODE_PORT}" == "${T3_PORT}" ]]; then
     die "OPENCODE_PORT and T3_PORT cannot be the same (${OPENCODE_PORT}) when both OpenCode and T3 Code are enabled."
   fi
@@ -746,17 +852,14 @@ main() {
   install_node
   setup_tailscale
 
-  if [[ "${INSTALL_T3}" == "true" ]]; then
-    install_t3
-    setup_and_verify_t3
-    log "Run './pair.sh' (or './pair.sh t3') to generate a one-time T3 Code pairing URL over Tailscale."
-  else
-    log "Skipping T3 Code setup (INSTALL_T3=${INSTALL_T3})."
-  fi
-
   if [[ "${INSTALL_OPENCODE}" == "true" ]]; then
-    install_opencode
-    configure_opencode
+    if command -v opencode >/dev/null 2>&1 && opencode service status >/dev/null 2>&1 &&
+      [[ "${OPENCODE_FORCE_RESTART}" != "true" && "${OPENCODE_ROTATE_PASSWORD}" != "true" ]]; then
+      log "Preserving the running OpenCode service. Set OPENCODE_FORCE_RESTART=true to apply installation or config changes."
+    else
+      install_opencode
+      configure_opencode
+    fi
     start_and_verify_opencode
     print_pairing_url
   else
@@ -791,6 +894,34 @@ main() {
     log "Skipping Claude Code CLI setup (INSTALL_CLAUDE=${INSTALL_CLAUDE})."
   fi
 
+  if [[ "${INSTALL_ANTIGRAVITY}" == "true" ]]; then
+    install_antigravity
+    log "For T3 Code sign-in, open Settings → Providers → Antigravity. For standalone use, run 'agy login --no-browser'."
+  else
+    log "Skipping Antigravity CLI setup (INSTALL_ANTIGRAVITY=${INSTALL_ANTIGRAVITY})."
+  fi
+
+  if [[ "${INSTALL_T3}" == "true" ]]; then
+    ensure_systemd_linger
+    systemctl --user show-environment >/dev/null || die "The systemd user manager is unavailable. Run bootstrap as the T3 service user from a normal login or SSH session."
+    T3_PID="$(systemctl --user show -p MainPID --value t3code.service)"
+    T3_ACTIVE="false"
+    if systemctl --user is-active --quiet t3code.service; then
+      T3_ACTIVE="true"
+    fi
+    if [[ "${T3_ACTIVE}" == "true" && "${T3_FORCE_RESTART}" != "true" ]]; then
+      if [[ "$(extract_t3_version)" != "${T3CODE_VERSION}" ]]; then
+        warn "Deferring the T3 CLI version change to preserve the running service. Rerun with T3_FORCE_RESTART=true when ready."
+      fi
+    else
+      install_t3
+    fi
+    setup_and_verify_t3
+    log "Run './pair.sh' (or './pair.sh t3') to generate a one-time T3 Code pairing URL over Tailscale."
+  else
+    log "Skipping T3 Code setup (INSTALL_T3=${INSTALL_T3})."
+  fi
+
   if [[ "${INSTALL_GLAB}" == "true" ]]; then
     install_glab
     log "Run 'glab auth login' interactively on the host to authenticate GitLab CLI."
@@ -801,4 +932,6 @@ main() {
   log "Bootstrap complete."
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

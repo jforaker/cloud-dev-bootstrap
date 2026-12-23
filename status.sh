@@ -21,7 +21,7 @@ section() {
 
 is_valid_port() {
   local port="$1"
-  [[ "${port}" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 ))
+  [[ "${port}" =~ ^[0-9]{1,5}$ ]] && (( 10#${port} >= 1 && 10#${port} <= 65535 ))
 }
 
 if ! is_valid_port "${OPENCODE_PORT}"; then
@@ -108,11 +108,11 @@ elif [[ -n "${TS_IP}" ]]; then
   fi
   ss -tlnp 2>/dev/null | grep -E "(^|[[:space:]])${TS_IP//./\\.}:${OPENCODE_PORT}([[:space:]]|$)" || printf 'No matching listener found for %s:%s\n' "${TS_IP}" "${OPENCODE_PORT}"
 
-  HTTP_CODE="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
+  HTTP_CODE="$(curl --noproxy "*" -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
     -o /dev/null -w '%{http_code}' "http://${TS_IP}:${OPENCODE_PORT}" 2>/dev/null || true)"
   printf 'HTTP /:  %s\n' "${HTTP_CODE:-000}"
 
-  AUTH_CODE="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
+  AUTH_CODE="$(curl --noproxy "*" -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
     -o /dev/null -w '%{http_code}' "http://${TS_IP}:${OPENCODE_PORT}${OPENCODE_AUTH_CHECK_PATH}" 2>/dev/null || true)"
   if [[ "${AUTH_CODE}" == "401" || "${AUTH_CODE}" == "403" ]]; then
     printf 'Auth (%s): %s (unauthenticated rejected)\n' "${OPENCODE_AUTH_CHECK_PATH}" "${AUTH_CODE}"
@@ -124,7 +124,7 @@ else
 fi
 
 section "T3 Code"
-T3_DROPIN_DIR="${HOME}/.config/systemd/user/t3code.service.d"
+T3_DROPIN_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user/t3code.service.d"
 T3_BIND_HOST="${TS_IP}"
 if [[ -f "${T3_DROPIN_DIR}/override.conf" ]]; then
   T3_DROPIN_HOST="$(sed -n 's/^Environment=T3CODE_HOST=//p' "${T3_DROPIN_DIR}/override.conf" 2>/dev/null | tr -d '[:space:]' || true)"
@@ -191,11 +191,11 @@ elif [[ -n "${T3_BIND_HOST}" ]]; then
   ss -tlnp 2>/dev/null | grep -E "(^|[[:space:]])${T3_BIND_HOST//./\\.}:${T3_PORT}([[:space:]]|$)" || printf 'No matching listener found for %s:%s\n' "${T3_BIND_HOST}" "${T3_PORT}"
 
   printf 'Target:  http://%s:%s\n' "${T3_BIND_HOST}" "${T3_PORT}"
-  T3_HEALTH_CODE="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
+  T3_HEALTH_CODE="$(curl --noproxy "*" -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
     -o /dev/null -w '%{http_code}' "http://${T3_BIND_HOST}:${T3_PORT}${T3_HEALTH_PATH}" 2>/dev/null || true)"
   printf 'Health (%s): %s\n' "${T3_HEALTH_PATH}" "${T3_HEALTH_CODE:-000}"
 
-  T3_AUTH_CODE="$(curl -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
+  T3_AUTH_CODE="$(curl --noproxy "*" -sS --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_API_MAX_TIME}" \
     -o /dev/null -w '%{http_code}' "http://${T3_BIND_HOST}:${T3_PORT}${T3_AUTH_CHECK_PATH}" 2>/dev/null || true)"
   if [[ "${T3_AUTH_CODE}" == "401" || "${T3_AUTH_CODE}" == "403" ]]; then
     printf 'Auth (%s): %s (unauthenticated rejected)\n' "${T3_AUTH_CHECK_PATH}" "${T3_AUTH_CODE}"
@@ -228,6 +228,14 @@ if command -v claude >/dev/null 2>&1; then
   printf 'Version: %s\n' "$(claude --version 2>/dev/null | head -n 1 || echo 'error reading version')"
 else
   printf 'claude: not installed\n'
+fi
+
+section "Antigravity CLI"
+if command -v agy >/dev/null 2>&1; then
+  printf 'Binary:  %s\n' "$(command -v agy)"
+  printf 'Version: %s\n' "$(agy --version 2>/dev/null || echo 'error reading version')"
+else
+  printf 'Antigravity CLI is not installed.\n'
 fi
 
 section "GitLab CLI (glab)"
