@@ -82,6 +82,8 @@ grep -Fq 'Download failed for https://example.invalid/install' "${sandbox}/error
 test ! -e "${sandbox}/ran"
 
 # Simulate Google's installer to check the staging home and skip-on-rerun.
+# The installer calls this stub indirectly.
+# shellcheck disable=SC2317
 curl() {
   local output
   while [[ "$1" != -o ]]; do shift; done
