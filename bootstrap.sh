@@ -638,64 +638,45 @@ install_muse() {
   log "Installed Muse Code CLI: $(muse --version | sed -n '1p')"
 }
 
-# 12. Install Codex CLI (@openai/codex) idempotently (interactive 'codex login --device-auth' is left to the user)
-install_codex() {
-  if command -v codex >/dev/null 2>&1 && codex --version >/dev/null 2>&1; then
-    log "Codex CLI already installed: $(codex --version | sed -n '1p')"
-    return
+# Install a CLI into ~/.local/bin with its vendor's installer. A root-owned global
+# npm install cannot update itself, so an existing npm copy does not count as installed.
+install_user_cli() {
+  local name="$1" command_name="$2" npm_package="$3" url="$4"
+  shift 4
+  local binary="${HOME}/.local/bin/${command_name}"
+
+  if "${binary}" --version >/dev/null 2>&1; then
+    log "${name} already installed: $("${binary}" --version | sed -n '1p')"
+  else
+    log "Installing ${name} to ${binary}..."
+    run_installer "${name}" "${url}" timeout "${INSTALL_TIMEOUT}" "$@"
+    hash -r
+    if ! "${binary}" --version >/dev/null 2>&1; then
+      die "Failed to install a working ${name} binary at ${binary}."
+    fi
+    log "Installed ${name}: $("${binary}" --version | sed -n '1p')"
   fi
 
-  local npm_prefix
-  npm_prefix="$(npm prefix -g 2>/dev/null || true)"
-  local npm_cmd=(npm)
-  if [[ -n "${npm_prefix}" && ! -w "${npm_prefix}" && "${EUID}" -ne 0 ]]; then
-    npm_cmd=(sudo npm)
+  local npm_root
+  npm_root="$(npm root -g 2>/dev/null || true)"
+  if [[ -n "${npm_root}" && -d "${npm_root}/${npm_package}" ]]; then
+    local npm_command="npm"
+    if [[ ! -w "${npm_root}" ]]; then
+      npm_command="sudo npm"
+    fi
+    warn "An older npm copy of ${name} remains in ${npm_root}. Remove it with: ${npm_command} uninstall -g ${npm_package}"
   fi
-
-  log "Installing @openai/codex globally..."
-  npm_install @openai/codex "${npm_cmd[@]}" install -g
-
-  if ! command -v codex >/dev/null 2>&1 || ! codex --version >/dev/null 2>&1; then
-    die "Failed to install a working @openai/codex binary ('codex')."
-  fi
-
-  log "Installed Codex CLI: $(codex --version | sed -n '1p')"
 }
 
-# 13. Install Claude Code CLI (@anthropic-ai/claude-code) idempotently (interactive 'claude auth login' is left to the user)
+# 12. Install Codex CLI idempotently (interactive 'codex login --device-auth' is left to the user)
+install_codex() {
+  install_user_cli "Codex CLI" codex @openai/codex https://chatgpt.com/codex/install.sh \
+    env CODEX_NON_INTERACTIVE=1 CODEX_INSTALL_DIR="${HOME}/.local/bin" sh
+}
+
+# 13. Install Claude Code CLI idempotently (interactive 'claude auth login' is left to the user)
 install_claude() {
-  if command -v claude >/dev/null 2>&1 && claude --version >/dev/null 2>&1; then
-    log "Claude Code CLI already installed: $(claude --version | sed -n '1p')"
-    return
-  fi
-
-  local npm_major
-  npm_major="$(npm --version | cut -d. -f1)"
-
-  local npm_prefix
-  npm_prefix="$(npm prefix -g 2>/dev/null || true)"
-  local npm_cmd=(npm)
-  if [[ -n "${npm_prefix}" && ! -w "${npm_prefix}" && "${EUID}" -ne 0 ]]; then
-    npm_cmd=(sudo npm)
-  fi
-
-  if [[ "${npm_major}" =~ ^[0-9]+$ && "${npm_major}" -ge 12 ]]; then
-    log "npm v${npm_major} detected; installing @anthropic-ai/claude-code with --allow-scripts=@anthropic-ai/claude-code..."
-    npm_install @anthropic-ai/claude-code "${npm_cmd[@]}" install -g --allow-scripts=@anthropic-ai/claude-code
-  else
-    log "Installing @anthropic-ai/claude-code globally..."
-    npm_install @anthropic-ai/claude-code "${npm_cmd[@]}" install -g
-    if ! claude --version >/dev/null 2>&1; then
-      warn "claude --version failed (possible blocked postinstall); retrying with --allow-scripts=@anthropic-ai/claude-code..."
-      npm_install @anthropic-ai/claude-code "${npm_cmd[@]}" install -g --allow-scripts=@anthropic-ai/claude-code
-    fi
-  fi
-
-  if ! command -v claude >/dev/null 2>&1 || ! claude --version >/dev/null 2>&1; then
-    die "Failed to install a working @anthropic-ai/claude-code binary ('claude')."
-  fi
-
-  log "Installed Claude Code CLI: $(claude --version | sed -n '1p')"
+  install_user_cli "Claude Code CLI" claude @anthropic-ai/claude-code https://claude.ai/install.sh bash
 }
 
 # Google ships a rolling standalone installer. T3 v0.1.14 requires agy 1.5.1+.

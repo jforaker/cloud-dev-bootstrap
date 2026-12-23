@@ -71,8 +71,9 @@ cd cloud-dev-bootstrap
 
 #### Provider CLIs
 - `INSTALL_MUSE` — Install and verify the Muse Code CLI (`muse`) via `https://dev.meta.ai/install.sh` (default: `true`; installs to `~/.local/bin/muse`; `muse login` remains interactive)
-- `INSTALL_CODEX` — Install and verify the Codex CLI (`@openai/codex`) globally via npm (default: `true`; `codex login --device-auth` remains interactive)
-- `INSTALL_CLAUDE` — Install and verify the Claude Code CLI (`@anthropic-ai/claude-code`) globally via npm (default: `true`; `claude auth login` remains interactive)
+- `INSTALL_CODEX` — Install and verify the Codex CLI (`codex`) via `https://chatgpt.com/codex/install.sh` (default: `true`; installs to `~/.local/bin/codex`; `codex login --device-auth` remains interactive)
+- `INSTALL_CLAUDE` — Install and verify the Claude Code CLI (`claude`) via `https://claude.ai/install.sh` (default: `true`; installs to `~/.local/bin/claude`, so auto-updates work without root; `claude auth login` remains interactive)
+  - Earlier versions of this script installed Codex and Claude Code with `sudo npm install -g`, which blocks self-updates. Rerunning `bootstrap.sh` installs the user-level versions; it then prints the command to remove each old npm copy.
 
 - `INSTALL_ANTIGRAVITY` — Install Google Antigravity CLI (`agy`) from Google’s Linux installer (default: `true`; set `INSTALL_ANTIGRAVITY=false` to skip). Google’s installer tracks the current release and provides no exact-version flag. Bootstrap keeps working existing installs and checks the minimum for T3 Code v0.1.14.
 
@@ -174,7 +175,7 @@ t3 browser setup
 
 ## Connecting Model Providers & Credential Storage
 
-`bootstrap.sh` automatically installs the **Codex** (`@openai/codex`), **Claude Code** (`@anthropic-ai/claude-code`), **Muse** (`muse`), and **Antigravity** (`agy`) CLIs by default (unless disabled via `INSTALL_*=false`), and optionally **OpenCode** when `INSTALL_OPENCODE=true`. Authenticate coding-agent and model providers interactively on the host after bootstrapping (or via **Settings → Providers** inside T3 Code)—credentials are never stored or automated by `bootstrap.sh`:
+`bootstrap.sh` automatically installs the **Codex** (`codex`), **Claude Code** (`claude`), **Muse** (`muse`), and **Antigravity** (`agy`) CLIs by default (unless disabled via `INSTALL_*=false`), and optionally **OpenCode** when `INSTALL_OPENCODE=true`. Authenticate coding-agent and model providers interactively on the host after bootstrapping (or via **Settings → Providers** inside T3 Code)—credentials are never stored or automated by `bootstrap.sh`:
 
 - **Codex** (OpenAI):
   ```bash

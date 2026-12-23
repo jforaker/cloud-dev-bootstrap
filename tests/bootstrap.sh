@@ -101,3 +101,40 @@ install_antigravity
 install_antigravity
 test "$(agy --version)" = 1.6.2
 test "$(grep -Fxc google-installer "${calls}")" = 1
+
+# An existing npm copy must not block the user-level Codex/Claude installs, and
+# reruns must not reinstall.
+npm_copies="${sandbox}/npm-root"
+mkdir -p "${npm_copies}/@openai/codex" "${npm_copies}/@anthropic-ai/claude-code" "${sandbox}/npm-bin"
+for cli in codex claude; do
+  printf '#!/bin/sh\necho npm-copy\n' > "${sandbox}/npm-bin/${cli}"
+  chmod +x "${sandbox}/npm-bin/${cli}"
+done
+export PATH="${HOME}/.local/bin:${sandbox}/npm-bin:/usr/bin:/bin"
+npm() {
+  [[ "$*" == 'root -g' ]] || die "Unexpected npm command: $*"
+  printf '%s\n' "${npm_copies}"
+}
+curl() {
+  local output cli
+  while [[ "$1" != -o ]]; do shift; done
+  output="$2"
+  case "${*: -1}" in
+    https://chatgpt.com/codex/install.sh) cli=codex ;;
+    https://claude.ai/install.sh) cli=claude ;;
+    *) die "Unexpected download: ${*: -1}" ;;
+  esac
+  cat > "${output}" <<INSTALLER
+set -eu
+printf '#!/bin/sh\necho user-copy\n' > "\${HOME}/.local/bin/${cli}"
+chmod +x "\${HOME}/.local/bin/${cli}"
+INSTALLER
+  printf '%s\n' "${cli}-installer" >> "${calls}"
+}
+for cli in codex claude; do
+  "install_${cli}" 2>"${sandbox}/error"
+  grep -Fq 'uninstall -g @' "${sandbox}/error"
+  "install_${cli}" 2>/dev/null
+  test "$("${cli}" --version)" = user-copy
+  test "$(grep -Fxc "${cli}-installer" "${calls}")" = 1
+done
